@@ -8,6 +8,8 @@ is staging for the next release. See `AGENTS.md` for the rules.
 
 ## Unreleased
 
+## 0.4.0 — 2026-11-26
+
 - The catalog refresh hook now honours `context.allowNetwork`. Pi passes `allowNetwork: false`
   for the offline restore phase of a refresh (`PI_OFFLINE`, cache-only restore). There the hook
   neither probes nor registers: it serves the newest catalog it knows — this process's own probe
