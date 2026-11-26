@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { LlamaSwapInstance } from "../lib/types.js";
 import {
 	buildBaseUrl,
-	buildServerOrigin,
+	buildManagementBaseUrl,
 	defaultInstance,
 	mergeConfig,
 	normalizeBasePath,
@@ -43,28 +43,51 @@ describe("normalizeBasePath", () => {
 	});
 });
 
-describe("buildServerOrigin", () => {
-	it("builds {scheme}://{host}:{port}", () => {
-		expect(buildServerOrigin({ origin: "http://127.0.0.1", port: 8080 } as LlamaSwapInstance)).toBe(
+describe("buildManagementBaseUrl", () => {
+	it("builds {scheme}://{host}:{port} for the default base path", () => {
+		expect(buildManagementBaseUrl({ origin: "http://127.0.0.1", port: 8080 } as LlamaSwapInstance)).toBe(
 			"http://127.0.0.1:8080",
 		);
 	});
 
 	it("prepends http:// to a bare host", () => {
-		expect(buildServerOrigin({ origin: "127.0.0.1", port: 8080 } as LlamaSwapInstance)).toBe(
+		expect(buildManagementBaseUrl({ origin: "127.0.0.1", port: 8080 } as LlamaSwapInstance)).toBe(
 			"http://127.0.0.1:8080",
 		);
 	});
 
 	it("applies the configured port", () => {
-		expect(buildServerOrigin({ origin: "http://example.com", port: 9000 } as LlamaSwapInstance)).toBe(
+		expect(buildManagementBaseUrl({ origin: "http://example.com", port: 9000 } as LlamaSwapInstance)).toBe(
 			"http://example.com:9000",
 		);
 	});
 
-	it("strips any path, search, and hash from the origin", () => {
+	it("keeps the mount the API base path sits under", () => {
 		expect(
-			buildServerOrigin({ origin: "http://example.com/some/path?x=1#frag", port: 8080 } as LlamaSwapInstance),
+			buildManagementBaseUrl({
+				origin: "http://example.com",
+				port: 8080,
+				basePath: "/llama/v1",
+			} as LlamaSwapInstance),
+		).toBe("http://example.com:8080/llama");
+	});
+
+	it("keeps a nested mount", () => {
+		expect(
+			buildManagementBaseUrl({
+				origin: "https://example.com",
+				port: 8443,
+				basePath: "/services/lab/llama/v1",
+			} as LlamaSwapInstance),
+		).toBe("https://example.com:8443/services/lab/llama");
+	});
+
+	it("drops the origin path, search, and hash when basePath is unset", () => {
+		expect(
+			buildManagementBaseUrl({
+				origin: "http://example.com/some/path?x=1#frag",
+				port: 8080,
+			} as LlamaSwapInstance),
 		).toBe("http://example.com:8080");
 	});
 });

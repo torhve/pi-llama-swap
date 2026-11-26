@@ -10,7 +10,8 @@
 import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
 import { configPath, loadConfig, saveContextOverride } from "./lib/config.js";
-import { refreshProvider } from "./lib/provider.js";
+import { createBatcher, startStatusWatcher } from "./lib/events.js";
+import { publishedModelIds, refreshProvider } from "./lib/provider.js";
 import type { LlamaSwapConfig, RefreshResult } from "./lib/types.js";
 
 /** Warns about an unloadable config file at most once per session. */
@@ -84,6 +85,94 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 	if (result.error) {
 		console.warn(`[llama-swap] ${result.error}`);
 	}
+
+	// Model status tags driven by llama-swap's /api/events stream: a state
+	// change re-registers the providers, so the picker tags an upstream as
+	// starting/ready without waiting for the next response. Each watcher reports
+	// its own instance; one shared debounce turns a burst across instances into
+	// a single refresh, and a change to a model this instance never published
+	// does not trigger one at all.
+	const STATUS_DEBOUNCE_MS = 300;
+	const statusWatchers: Array<() => void> = [];
+	let statusAbort: AbortController | undefined;
+
+	const stopStatusWatchers = () => {
+		statusAbort?.abort();
+		statusAbort = undefined;
+		for (const cleanup of statusWatchers) cleanup();
+		statusWatchers.length = 0;
+		statusRefreshes.cancel();
+	};
+
+	const runStatusRefresh = () => {
+		void (async () => {
+			const refreshConfig = await loadConfigSafe(undefined);
+			if (!refreshConfig) return;
+			const refresh = await refreshProvider(pi, refreshConfig);
+			applyRefreshErrors(
+				undefined,
+				refresh,
+				new Set(refreshConfig.instances.map((i) => i.id)),
+				lastErrorByInstance,
+			);
+		})().catch((err) => {
+			console.warn(
+				`[llama-swap] status-triggered refresh failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		});
+	};
+
+	// One refresh per burst, however many instance watchers report in it.
+	const statusRefreshes = createBatcher(STATUS_DEBOUNCE_MS, runStatusRefresh);
+
+	const startStatusWatchers = () => {
+		stopStatusWatchers();
+		// A fresh controller per start: a stopped one cannot be restarted.
+		const abort = new AbortController();
+		statusAbort = abort;
+		void (async () => {
+			const watchConfig = await loadConfigSafe(undefined);
+			if (!watchConfig || abort.signal.aborted) return;
+			for (const instance of watchConfig.instances) {
+				statusWatchers.push(
+					startStatusWatcher(instance, {
+						signal: abort.signal,
+						logger: (message) => console.warn(`[llama-swap] ${instance.id} status stream: ${message}`),
+						onModelStateChanged: (changed, fullSnapshot) => {
+							// A full snapshot is a reconciliation or a model leaving the
+							// list; the latter names no vanished id, so it always counts.
+							// A diff of a llama-swap snapshot may carry models this
+							// instance never published — a peer, or an idle upstream you
+							// do not list — and those must not wake the picker. Nothing
+							// published yet: assume any change matters.
+							if (!fullSnapshot) {
+								const published = publishedModelIds(instance.id);
+								if (published.size > 0 && !changed.some((entry) => published.has(entry.id))) {
+									return;
+								}
+							}
+							statusRefreshes.schedule();
+						},
+					}),
+				);
+			}
+		})().catch((err) => {
+			console.warn(
+				`[llama-swap] failed to start the status stream: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		});
+	};
+
+	// Watching is interactive-only: in print/json/list-models modes the process
+	// must not hold an SSE connection, and the picker does not exist to tag.
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		startStatusWatchers();
+	});
+
+	pi.on("session_shutdown", () => {
+		stopStatusWatchers();
+	});
 
 	// A llama-swap upstream is started by the first provider request. Refresh
 	// once its response headers arrive so `/running` exposes the proxy and we

@@ -11,6 +11,8 @@ Pi coding agent extension that registers a **llama-swap** provider and discovers
 - Marks models as reasoning-capable (thinking) when `/props` reports `chat_template_caps.supports_preserve_reasoning`, or when the `chat_template` itself renders a think block (`enable_thinking`, `preserve_thinking`, `reasoning_content`, `reasoning_effort`, or a `<think>` tag). Engines that are not llama.cpp publish the template but no capability flags, so the template is the only signal they give. An engine that reports neither leaves the cached thinking support untouched rather than recording `false`.
 - Tags models that are running on llama-swap in the `/model` picker name via `GET /running` process state (e.g. `Qwen3-8B [🟢 running]`, `[🟡 starting]`, `[🟠 stopping]`), so you can tell which upstream is loaded at a glance — updates on every refresh
 - Keeps a downed instance's models in the picker tagged ` [⛔ down]` instead of dropping them, and notifies at most once per failure (plus one recovery notice) — see [Instance health](#instance-health)
+- Watches `GET /api/events` on each instance and re-registers providers when a model's state changes, so a model that starts loading shows `[🟡 starting]` and a ready one `[🟢 running]` as soon as llama-swap reports it, without waiting for a response. One refresh per burst across instances; a dropped stream retries with backoff (see [Live status tags](#live-status-tags))
+- Persists the last known catalog through pi's own models store, so a fresh or offline session shows the current model list instead of an empty one
 - Caches discovered capabilities (thinking, vision, context window, max tokens) in the config file so pi knows them between runs, even for models that are not currently running — see [Model capabilities cache](#model-capabilities-cache)
 - For reasoning models, drives the chat template via `chat_template_kwargs` (`enable_thinking` + `reasoning_effort`): off → thinking disabled, minimal/low → `low`, medium → `medium`, high → `xhigh`
 - Uses OpenAI Chat Completions API (`openai-completions`) for streaming
@@ -20,10 +22,21 @@ Pi coding agent extension that registers a **llama-swap** provider and discovers
 Pi has no "the model picker was opened" event. Instead it refreshes every provider's catalog at that moment (`ModelSelectorComponent` renders the cached snapshot immediately, then refreshes in the background with a 15s cap and cancels it if you close the picker). This extension registers a `refreshModels` hook, so opening `/model` re-reads `GET /v1/models` and pi publishes the returned list — a model llama-swap gained after startup shows up while you are choosing, with no restart or `/reload`.
 
 Deliberate choices:
-- **`context.allowNetwork` is ignored.** Pi only passes `allowNetwork: false` when `PI_OFFLINE` is set, and honouring it would freeze the catalog then. llama-swap is a local service, and pi's own llama.cpp extension likewise keeps local model discovery live under `PI_OFFLINE`, so these probes are treated as local.
+- **`context.allowNetwork` is honoured.** Pi passes `allowNetwork: false` for the offline restore phase of a refresh (`PI_OFFLINE`, cache-only restore). In that phase the hook neither probes nor registers: it serves the newest catalog it knows — this process's own probe when it is newer than pi's stored snapshot, the stored snapshot otherwise, then the last list it published — and an empty list when nothing was ever discovered. pi's own llama.cpp extension follows the same rule.
+- **The extension's own boot and event probes stay live under `PI_OFFLINE`.** The hook above honors pi's `allowNetwork: false`, but the startup probe that populates the picker (and the response-driven re-probes) run in the extension itself, not through pi's refresh contract — pi does not expose `PI_OFFLINE` to extensions. llama-swap is a local service, so those probes are treated as local. A catalog opened offline still works: it serves the last published list.
 - **A probe from the last second is reused** (per instance) instead of repeated. Pi refreshes right after startup and twice per refresh, and a re-probe of a dead instance would otherwise cost another 3s timeout. `force` (e.g. `pi update --models`) always re-probes. Tradeoff: a picker opened within a second of a background probe can show a ≤1s stale list.
 - **Cancelling is not an outage.** An aborted refresh propagates to pi without down-tagging or caching, so a later refresh cannot inherit stale ` [⛔ down]` tags.
 - **No in-flight dedupe** between this hook and the event-driven probes; two refreshes racing can fetch twice. `/llama-swap-refresh` and the event handlers share one in-flight registration pass.
+
+## Live status tags
+
+Open `GET /api/events` on each configured instance, in the interactive (TUI) session only — the picker does not exist in print or JSON mode. llama-swap serves it from its own process, so it reports the same thing for every backend — basalt, llamacpp, strata — and for the models behind a proxy. The stream carries the full status snapshot of every configured model. On connect and on every reconnect, the first snapshot fires one reconciliation refresh — stale live tags are worse than one extra fetch, and it is what catches a model that changed state before the stream opened. After that the watcher reports only the models whose state changed, and a state change in a model this instance never published is ignored: a peer, or an idle upstream you do not list, cannot wake the picker. The providers then re-register a beat later, so the picker shows `[🟡 starting]` and `[🟢 running]` as the engine progresses, without waiting for the next provider response. Reports from all instances are coalesced into one refresh (300 ms window), and the window does not slide, so a busy stream cannot postpone it.
+
+The stream is best-effort: the extension logs a dropped connection at most once a minute, retries after a capped exponential backoff (2 s, doubling to a 60 s cap, with ±25 % jitter so several instances do not reconnect in step), and never fails a refresh over it. A stream that stayed open gets the short delay back. Closing the session aborts the in-flight request and stops the retry loop. Loading progress (`loadingProgress`, `loadingMessage`) only appears when the upstream reports it — llama.cpp health checks report that shape, and a custom backend may not. The model tags do not need it.
+
+## Catalog persistence
+
+Every successful network refresh writes the catalog it just registered through pi's own `context.publish({ persist })` hook — a tag-free snapshot (`id`, `name`, `api`, `baseUrl`, capabilities, `checkedAt`). pi stores it provider-scoped and hands it back as `context.stored` on later refreshes. An offline restore therefore shows the last known catalog even in a fresh session, instead of an empty picker. The persisted copy never carries `[🟢 running]` tags: re-tagging happens from the live state, and a stale tag in a stored list would lie about a model that is not running. An offline restore serves the newest catalog this process knows: when this session already probed the instance after `checkedAt`, its own list wins, tags included. Persisting is best-effort — a store failure logs a warning and leaves the live refresh untouched.
 
 ## Instance health
 Each refresh probes every configured instance independently, so one dead instance doesn't spam errors or block the healthy ones:
@@ -89,6 +102,9 @@ Create `<agent-dir>/pi-llama-swap.json` to override defaults. `<agent-dir>` is p
   "preserveThinking": false,
   "contextOverrides": {
     "my-model": 32768
+  },
+  "maxTokensOverrides": {
+    "my-model": 8192
   }
 }
 ```
@@ -110,9 +126,10 @@ Multiple llama-swap servers — use the `instances` array. Each entry registers 
 | `name` | Provider name shown in pi. Default: `Llama Swap`, `Llama Swap 2`, … |
 | `origin` | Scheme + host (e.g. `http://192.168.1.10`) |
 | `port` | TCP port (1–65535) |
-| `basePath` | API path prefix (default `/v1`; normalized to end with `/v1`) |
+| `basePath` | API path prefix (default `/v1`; normalized to end with `/v1`). The path in front of `/v1` is the mount: management probes (`/running`, `/props`, `/upstream`, `/api/events`) are reached under it too, so `/llama/v1` probes `/llama/running`. |
 | `apiKey` | Bearer token when llama-swap uses `apiKeys` |
 | `contextOverrides` | Per-model context overrides (model id → tokens). Use `/llama-swap-set-context-length` instead of editing manually. |
+| `maxTokensOverrides` | Per-model max output-token overrides (model id prefix → tokens). `maxTokens` is the output budget pi reads; the default is half the context window, which doubles as the budget for models nothing reports. Longest matching prefix wins; beats every discovered value. |
 | `preserveThinking` | Set `false` to stop replaying past assistant thinking into each request. Absent or `true` keeps today's behaviour. Only `false` sends the `preserve_thinking` / `preserve_reasoning` chat-template kwargs — see [Preserve thinking](#preserve-thinking). |
 | `preserveThinkingOverrides` | Per-model override of `preserveThinking` (model id → boolean). Wins over the instance-level value for the models it names. |
 | `modelCapabilities` | Auto-generated cache of discovered capabilities (model id → `{reasoning, imageInput, contextWindow, maxTokens, answerNow, engine, engineBuild}`). Written by the extension; safe to edit or delete. |
@@ -143,6 +160,12 @@ answer 409 instead of starting one, and `/upstream/<id>/props` runs only after t
 for a model `/running` reported ready. A reverse proxy in front of llama-swap must forward
 `/upstream/<id>/props` for that probe to work.
 Precedence (highest wins): user `contextOverrides` > live detection (`/running` + `/props`) > `/v1/models` entries > cache > defaults (256K context; max tokens default to half the context window, since servers typically run llama.cpp with `n_predict -1`). Image input is the exception: a `true` from **any** source wins, because llama-swap declares it per model in `/v1/models` even when the model is unloaded.
+
+Max output tokens have a second user override: `maxTokensOverrides`, a prefix map of model id → tokens. Keys are prefixes — a model id matches any key it starts with — and the longest matching key wins, so `"llama": 8192` covers `llama-3-8b` and `"llama-3": 16384` beats it for `llama-3-8b`. The override beats every discovered value, including the cached one, and is re-applied to a restored catalog on a later offline session. It is not written to the `modelCapabilities` cache — it is a static setting, not a discovered fact. An unknown model id with no matching prefix is unchanged.
+
+Two guardrails. First, prefixes are broad: a key like `"llama"` applies to every `llama*` model, so keep keys as tight as your list allows — the exact model id is the narrowest. Second, pi's own `models.json` `modelOverrides` win over this extension: pi merges user-config overrides after the extension returns the model list, so an `maxTokens` you set there for the same model replaces the extension's value. Set the extension's override for backbone-wide values, and pi's override for per-model exceptions.
+
+Values are validated at load: a non-integer or non-positive entry is dropped, not honoured.
 
 You can delete the `modelCapabilities` block at any time — it rebuilds as models are used.
 

@@ -8,7 +8,7 @@ import type { ExtensionAPI, ProviderConfig, ProviderModelConfig } from "@earendi
 import { withAbortTimeout } from "./abort.js";
 import { fetchModels, LlamaSwapClientError } from "./client.js";
 import { DEFAULT_INSTANCE_ID, resolvePreserveThinking, saveModelCapabilities } from "./config.js";
-import { buildModelLimits, resolveContextWindow, resolveMaxTokens } from "./context.js";
+import { buildModelLimits, resolveContextWindow, resolveMaxTokens, resolvePrefixOverride } from "./context.js";
 import type { LlamaSwapConfig, LlamaSwapInstance, OpenAIModelEntry, RefreshResult } from "./types.js";
 import { buildBaseUrl } from "./url.js";
 
@@ -39,6 +39,17 @@ const registeredIds = new Set<string>();
  * keeps showing the instance's models instead of losing them.
  */
 const lastKnownModelsByInstance = new Map<string, ProviderModelConfig[]>();
+
+/**
+ * Model ids the last successful probe published for an instance. Empty for an
+ * instance never probed successfully, which tells callers they cannot judge
+ * whether a change concerns this instance.
+ * @param instanceId - Instance id as registered with pi.
+ * @returns Read-only set of model ids.
+ */
+export function publishedModelIds(instanceId: string): ReadonlySet<string> {
+	return new Set((lastKnownModelsByInstance.get(instanceId) ?? []).map((m) => m.id));
+}
 
 /**
  * Instance ids currently registered with a ` [⛔ down]` tag. While down,
@@ -172,6 +183,20 @@ function downTaggedModels(models: ProviderModelConfig[]): ProviderModelConfig[] 
 }
 
 /**
+ * Models from pi's stored catalog that belong to this instance. A persisted
+ * entry names its provider; an entry that names none is kept, because pi keys
+ * the store per provider and a snapshot written by an older version may omit
+ * the field.
+ * @param stored - The stored snapshot pi hands to the refresh hook.
+ * @param instanceId - Provider id of this instance.
+ * @returns This instance's models from the snapshot.
+ */
+function storedModelsFor(stored: RefreshModelsContext["stored"], instanceId: string): ProviderModelConfig[] {
+	const models = (stored?.models ?? []) as (ProviderModelConfig & { provider?: string })[];
+	return models.filter((m) => !m.provider || m.provider === instanceId);
+}
+
+/**
  * Registers one llama-swap provider with the given models, plus a
  * `refreshModels` hook pi calls when it refreshes catalogs.
  * @param pi - Pi extension API.
@@ -196,9 +221,11 @@ export function registerLlamaSwapProvider(
 		// return, so this only fetches — registering here would rebuild providers
 		// mid-refresh. A failed probe returns the last known list tagged down, so
 		// the picker keeps showing this instance's models instead of losing them.
-		// context.allowNetwork is deliberately ignored: llama-swap is a local
-		// service, and pi only passes allowNetwork:false under PI_OFFLINE — pi's own
-		// llama.cpp extension likewise keeps local model discovery live offline.
+		// context.allowNetwork is honoured: pi passes allowNetwork:false for the
+		// offline restore phase of a refresh, before any network phase. pi's own
+		// llama.cpp extension follows the same rule. Offline this hook neither
+		// probes nor registers: it serves the newest catalog this process knows,
+		// so the network phase of the same refresh still runs.
 		refreshModels: async (context: RefreshModelsContext): Promise<ProviderModelConfig[]> => {
 			// pi refreshes catalogs at startup and every time the picker opens, so
 			// reuse a probe that just ran rather than round-tripping again.
@@ -206,9 +233,54 @@ export function registerLlamaSwapProvider(
 			if (!context.force && recent && Date.now() - recent.at < REFRESH_REUSE_WINDOW_MS) {
 				return recent.models;
 			}
+			if (!context.allowNetwork) {
+				// Offline: do not touch the service. Serve the newest list this
+				// process knows: a probe newer than pi's stored snapshot wins,
+				// otherwise the stored snapshot, which carries no running tags.
+				// Current max-token overrides always win, even over a snapshot
+				// persisted before the config was edited.
+				const stored = context.stored;
+				const storedModels = storedModelsFor(stored, instance.id);
+				const newest =
+					recent && (!stored?.checkedAt || recent.at > stored.checkedAt)
+						? recent.models
+						: storedModels.length > 0
+							? storedModels
+							: lastKnownModelsByInstance.get(instance.id);
+				return (newest ?? []).map((m) => {
+					const override = resolvePrefixOverride(instance.maxTokensOverrides, m.id);
+					return override !== undefined && override !== m.maxTokens ? { ...m, maxTokens: override } : m;
+				});
+			}
 			try {
-				const { models: refreshed } = await fetchInstanceModels(instance, { signal: context.signal });
+				const { models: refreshed, cleanModels } = await fetchInstanceModels(instance, {
+					signal: context.signal,
+				});
 				downTaggedIds.delete(instance.id);
+				// Persist a tag-free snapshot so a fresh or later offline session
+				// keeps showing this catalog, without stale running tags.
+				try {
+					const published = await context.publish({
+						persist: {
+							models: cleanModels.map((m) => ({
+								...m,
+								provider: instance.id,
+								baseUrl,
+								api: m.api ?? ("openai-completions" as const),
+							})),
+							checkedAt: Date.now(),
+						},
+					});
+					// pi answers false when a newer refresh superseded this one or the
+					// call was aborted. An abort is routine (closing the picker); a
+					// superseded publish leaves the store holding the older catalog.
+					if (!published && !context.signal.aborted) {
+						console.warn(`[llama-swap] pi did not store the model catalog for ${instance.id}`);
+					}
+				} catch (err) {
+					const message = err instanceof Error ? err.message : String(err);
+					console.warn(`[llama-swap] failed to persist the model catalog: ${message}`);
+				}
 				return refreshed;
 			} catch (err) {
 				// Closing the picker aborts the refresh. That is not evidence the
@@ -242,6 +314,8 @@ export function registerLlamaSwapProvider(
 export interface InstanceModelFetch {
 	/** Pi-compatible model configs, status tags included. */
 	models: ProviderModelConfig[];
+	/** Same list with status tags stripped — the shape persisted to pi's models store. */
+	cleanModels: ProviderModelConfig[];
 	/** llama-swap process state per model id (from GET /running). */
 	runningStateByModel: Map<string, string>;
 }
@@ -281,7 +355,13 @@ export async function fetchInstanceModels(
 		reasoningByModel,
 		detectedByModel,
 		runningStateByModel,
-	} = await buildModelLimits(entries, instance, instance.contextOverrides, options?.signal);
+	} = await buildModelLimits(
+		entries,
+		instance,
+		instance.contextOverrides,
+		options?.signal,
+		instance.maxTokensOverrides,
+	);
 	// Resolve the preserve-thinking setting once per instance, before mapping.
 	const preserveThinkingByModel = new Map<string, boolean>();
 	for (const entry of entries) {
@@ -299,6 +379,19 @@ export async function fetchInstanceModels(
 		runningStateByModel,
 		preserveThinkingByModel,
 	);
+	// The persistable copy: the same models with the display name taken from the
+	// source entry (never re-parsed from a tagged display string).
+	// The persistable copy: display names taken from the /v1/models entries,
+	// never re-parsed from a tagged display string. Keyed by model id, so a
+	// differently ordered or extended listing cannot misname a model.
+	const baseNameById = new Map<string, string>();
+	for (const entry of entries) {
+		if (!baseNameById.has(entry.id)) {
+			const baseName = typeof entry.name === "string" && entry.name.length > 0 ? entry.name : entry.id;
+			baseNameById.set(entry.id, baseName);
+		}
+	}
+	const cleanModels = models.map((m) => ({ ...m, name: baseNameById.get(m.id) ?? m.name }));
 	lastKnownModelsByInstance.set(instance.id, models);
 	lastProbeByInstance.set(instance.id, { at: Date.now(), models });
 
@@ -313,7 +406,7 @@ export async function fetchInstanceModels(
 		}
 	}
 
-	return { models, runningStateByModel };
+	return { models, cleanModels, runningStateByModel };
 }
 
 /**

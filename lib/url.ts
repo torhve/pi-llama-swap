@@ -33,18 +33,24 @@ export function normalizeBasePath(pathname: string): string {
 }
 
 /**
- * Builds llama-swap server origin (`{scheme}://{host}:{port}`) without API path.
+ * Builds the base URL for llama-swap's management endpoints (`/running`,
+ * `/props`, `/upstream`, `/api/events`): server, port, and the path the
+ * instance is mounted under. The mount is `basePath` without the trailing
+ * `/v1`, because llama-swap serves its management API at the same mount as the
+ * OpenAI API: an instance reached through a proxy prefix (`basePath`
+ * `/llama/v1`) answers `/llama/running` there.
  * @param config - Instance connection settings.
- * @returns Root server URL for endpoints like `/running`.
+ * @returns Management base URL without trailing slash.
  */
-export function buildServerOrigin(config: LlamaSwapInstance): string {
+export function buildManagementBaseUrl(config: LlamaSwapInstance): string {
 	const origin = config.origin.includes("://") ? config.origin : `http://${config.origin}`;
 	const url = new URL(origin);
 	url.port = String(config.port);
-	url.pathname = "";
+	const basePath = normalizeBasePath(config.basePath ?? DEFAULT_BASE_PATH);
+	url.pathname = basePath.slice(0, -DEFAULT_BASE_PATH.length);
 	url.search = "";
 	url.hash = "";
-	return url.origin;
+	return url.toString().replace(/\/$/, "");
 }
 
 /**
@@ -137,6 +143,7 @@ export function mergeConfig(current: LlamaSwapInstance, partial: Partial<LlamaSw
 		basePath: partial.basePath ?? current.basePath,
 		apiKey: partial.apiKey !== undefined ? partial.apiKey : current.apiKey,
 		contextOverrides: partial.contextOverrides ?? current.contextOverrides,
+		maxTokensOverrides: partial.maxTokensOverrides ?? current.maxTokensOverrides,
 		preserveThinking: partial.preserveThinking !== undefined ? partial.preserveThinking : current.preserveThinking,
 		preserveThinkingOverrides:
 			partial.preserveThinkingOverrides !== undefined

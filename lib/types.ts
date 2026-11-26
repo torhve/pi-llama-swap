@@ -19,6 +19,12 @@ export interface LlamaSwapInstance {
 	/** Per-model context window overrides (model id -> tokens). */
 	contextOverrides?: Record<string, number>;
 	/**
+	 * Per-model max output token overrides (model id prefix -> tokens). Keys are
+	 * matched as prefixes — a model id matches any key the id starts with — and
+	 * the longest matching key wins. Beats every discovered value.
+	 */
+	maxTokensOverrides?: Record<string, number>;
+	/**
 	 * Replay past assistant thinking into each request. Absent or true: today's
 	 * behaviour. Only an explicit false changes the request.
 	 */

@@ -6,6 +6,7 @@
 index.ts          # pi hooks, slash commands, provider registration
 lib/provider.ts   # model list, refresh, mapping to pi model configs
 lib/context.ts    # /v1/models, /running and /props probes; capability detection
+lib/events.ts     # /api/events SSE watcher: frame parsing, state diff, backoff
 lib/config.ts     # <agent-dir>/pi-llama-swap.json: load, normalize, save
 lib/abort.ts      # one helper that combines caller abort and timeout
 lib/client.ts     # HTTP with the shared abort/timeout helper

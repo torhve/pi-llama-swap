@@ -8,6 +8,34 @@ is staging for the next release. See `AGENTS.md` for the rules.
 
 ## Unreleased
 
+- The catalog refresh hook now honours `context.allowNetwork`. Pi passes `allowNetwork: false`
+  for the offline restore phase of a refresh (`PI_OFFLINE`, cache-only restore). There the hook
+  neither probes nor registers: it serves the newest catalog it knows — this process's own probe
+  when it is newer than pi's stored snapshot, the stored snapshot otherwise, then the last list it
+  published — and an empty list when nothing was ever discovered. pi's own llama.cpp extension
+  follows the same rule.
+- Persist the catalog. A successful network refresh writes the list it registered through pi's own
+  models store (tag-free, with `checkedAt`), so a fresh or offline session shows the current model
+  list instead of an empty picker. Persisting is best-effort: a store failure is logged and the
+  live refresh is kept.
+- Watch `GET /api/events` on each instance for model state changes. When a model starts loading or
+  stops, the providers re-register a beat later, so the picker tags it `[🟡 starting]` / `[🟢
+  running]` as soon as llama-swap reports it, without waiting for the next response. Only the
+  models whose state changed are reported, and a change in a model this instance never published
+  starts no refresh. Reports from all instances share one 300 ms window, so one burst re-registers
+  once. On connect and on every reconnect the watcher fires one reconciliation refresh. The stream
+  is never fatal to a refresh. It reports the same status for every backend — basalt, llamacpp,
+  strata — because llama-swap serves it, not the engines; loading progress still only appears when
+  the upstream health-check reports it.
+- Management probes (`/running`, `/props`, `/upstream`, `/api/events`) now use the mount the API
+  base path sits under. Set `basePath` to `/llama/v1` and they reach `/llama/running` instead of
+  `/running`, so an instance behind a proxy prefix works as well as the OpenAI API already did.
+- A dropped `/api/events` stream retries with capped exponential backoff: 2 s, doubling to 60 s,
+  with ±25 % jitter. A stream that stayed open gets the short delay back.
+- New `maxTokensOverrides` config: model id prefix → tokens. Keys are prefixes, the longest
+  matching key wins, and the override beats every discovered value (including the cached one). A
+  model id with no matching prefix is unchanged. It is not written to the `modelCapabilities` cache.
+
 ## 0.3.0 — 2026-11-26
 
 - Add `preserveThinking` and `preserveThinkingOverrides`. Set `preserveThinking: false` and the

@@ -889,4 +889,43 @@ describe("buildModelLimits", () => {
 		// The aborted /running probe never reached /props.
 		expect(urls.some((u) => u.includes("/props"))).toBe(false);
 	});
+
+	it("applies a max-token override from a prefix key", async () => {
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const entries = [createEntry({ id: "llama-3-8b" })];
+		const result = await buildModelLimits(entries, createInstance(), undefined, undefined, { llama: 8192 });
+
+		expect(result.maxTokensByModel.get("llama-3-8b")).toBe(8192);
+	});
+
+	it("lets the longest matching prefix win", async () => {
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const entries = [createEntry({ id: "llama-3-8b" })];
+		const result = await buildModelLimits(entries, createInstance(), undefined, undefined, {
+			llama: 4096,
+			"llama-3": 8192,
+		});
+
+		expect(result.maxTokensByModel.get("llama-3-8b")).toBe(8192);
+	});
+
+	it("beats the configured capabilities cache", async () => {
+		const config = createInstance({
+			modelCapabilities: { "llama-3-8b": { maxTokens: 512 } },
+		});
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const entries = [createEntry({ id: "llama-3-8b" })];
+		const result = await buildModelLimits(entries, config, undefined, undefined, { llama: 8192 });
+
+		expect(result.maxTokensByModel.get("llama-3-8b")).toBe(8192);
+	});
+
+	it("leaves maxTokens alone when no prefix matches", async () => {
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const entries = [createEntry({ id: "qwen-32b", context_length: 4096 })];
+		const result = await buildModelLimits(entries, createInstance(), undefined, undefined, { llama: 8192 });
+
+		// The map stays empty; the default (floor(contextWindow/2)) applies later.
+		expect(result.maxTokensByModel.has("qwen-32b")).toBe(false);
+	});
 });

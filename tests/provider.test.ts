@@ -817,6 +817,315 @@ describe("refreshModels hook", () => {
 		await expect(refreshHook(pi)(refreshContext({ force: true }))).resolves.toEqual([]);
 	});
 
+	it("serves the last published list without probing when pi is offline", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+
+		// pi refreshes offline (cache-only restore): no probe, no down-tag.
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-2" })]);
+		const models = await refreshHook(pi)(refreshContext({ allowNetwork: false, force: true }));
+
+		expect(models.map((m) => m.id)).toEqual(["model-1"]);
+		expect(models.map((m) => m.name)).toEqual(["model-1"]);
+		expect(client.fetchModels).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps a legitimately empty catalog empty when pi is offline", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+
+		const models = await refreshHook(pi)(refreshContext({ allowNetwork: false, force: true }));
+
+		expect(models).toEqual([]);
+		expect(client.fetchModels).toHaveBeenCalledTimes(1);
+	});
+
+	it("keeps the current registration when pi is offline and nothing is known", async () => {
+		const { client } = await loadFresh();
+		client.fetchModels.mockRejectedValue(new Error("boom"));
+		stubEmptyRunning();
+		const pi = createMockPi();
+		registerLlamaSwapProvider(pi as unknown as ExtensionAPI, createInstance(), []);
+
+		// Nothing was ever known about the instance: the hook must not probe or
+		// replace the registration, so the network phase of a later refresh can run.
+		await expect(refreshHook(pi)(refreshContext({ allowNetwork: false, force: true }))).resolves.toEqual([]);
+		expect(client.fetchModels).not.toHaveBeenCalled();
+	});
+
+	it("persists a tag-free snapshot after a successful refresh", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		mockFetch((url) =>
+			String(url).endsWith("/running")
+				? jsonResponse({ running: [{ model: "model-1", state: "ready" }] })
+				: jsonResponse({}),
+		);
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+
+		let persisted: any;
+		const models = await refreshHook(pi)(
+			refreshContext({
+				force: true,
+				publish: async (publication) => {
+					persisted = publication.persist;
+					return true;
+				},
+			}),
+		);
+
+		// The live list keeps the running tag; the persisted snapshot drops it.
+		expect(models.map((m) => m.name)).toEqual(["model-1 [🟢 running]"]);
+		expect(persisted?.models?.map((m: any) => m.name)).toEqual(["model-1"]);
+		expect(persisted?.checkedAt).toBeGreaterThan(0);
+		expect(persisted?.models?.[0]).toEqual(
+			expect.objectContaining({
+				id: "model-1",
+				provider: "llama-swap",
+				api: "openai-completions",
+			}),
+		);
+	});
+
+	it("warns but keeps the live refresh when the persist step fails", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const models = await refreshHook(pi)(
+			refreshContext({
+				force: true,
+				publish: async () => {
+					throw new Error("store boom");
+				},
+			}),
+		);
+
+		expect(models.map((m) => m.id)).toEqual(["model-1"]);
+		expect(warn).toHaveBeenCalledTimes(1);
+		warn.mockRestore();
+	});
+
+	it("applies the current maxTokensOverrides to a stale stored catalog offline", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		const instance = createInstance({
+			maxTokensOverrides: { "model-1": 8192 },
+		});
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [instance] });
+
+		client.fetchModels.mockClear();
+		const stored = {
+			models: [
+				{
+					id: "model-1",
+					name: "model-1",
+					provider: "llama-swap",
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:8080/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 512,
+				},
+			],
+			checkedAt: Date.now(),
+		};
+		const models = await refreshHook(pi)(
+			refreshContext({ allowNetwork: false, force: true, stored: stored as never }),
+		);
+
+		// The stored snapshot carries 512, but the current config wins at restore.
+		expect(models[0].maxTokens).toBe(8192);
+		expect(client.fetchModels).not.toHaveBeenCalled();
+	});
+
+	it("offline refresh restores the persisted catalog without probing", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+
+		client.fetchModels.mockClear();
+		const stored = {
+			models: [
+				{
+					id: "model-9",
+					name: "model-9",
+					provider: "llama-swap",
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:8080/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				},
+			],
+			checkedAt: Date.now(),
+		};
+		const models = await refreshHook(pi)(
+			refreshContext({ allowNetwork: false, force: true, stored: stored as never }),
+		);
+
+		expect(models.map((m) => m.id)).toEqual(["model-9"]);
+		expect(client.fetchModels).not.toHaveBeenCalled();
+	});
+
+	it("prefers a newer in-memory probe over an older stored snapshot offline", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		mockFetch((url) =>
+			String(url).endsWith("/running")
+				? jsonResponse({ running: [{ model: "model-1", state: "ready" }] })
+				: jsonResponse({}),
+		);
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+
+		client.fetchModels.mockClear();
+		const stored = {
+			models: [
+				{
+					id: "model-9",
+					name: "model-9",
+					provider: "llama-swap",
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:8080/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				},
+			],
+			// A snapshot from an earlier session: the probe above just ran.
+			checkedAt: Date.now() - 60_000,
+		};
+		const models = await refreshHook(pi)(
+			refreshContext({ allowNetwork: false, force: true, stored: stored as never }),
+		);
+
+		// The fresher list wins, live running tags included, without a new probe.
+		expect(models.map((m) => m.name)).toEqual(["model-1 [🟢 running]"]);
+		expect(client.fetchModels).not.toHaveBeenCalled();
+	});
+
+	it("drops a stored model that belongs to another provider", async () => {
+		const { provider } = await loadFresh();
+		stubEmptyRunning();
+		const pi = createMockPi();
+		// Nothing probed in memory, so the stored snapshot is the only source.
+		provider.registerLlamaSwapProvider(pi as unknown as ExtensionAPI, createInstance(), []);
+		const stored = {
+			models: [
+				{
+					id: "foreign",
+					name: "foreign",
+					provider: "other-instance",
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:8081/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				},
+				{
+					id: "provider-less",
+					name: "provider-less",
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:8080/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				},
+				{
+					id: "model-1",
+					name: "model-1",
+					provider: "llama-swap",
+					api: "openai-completions",
+					baseUrl: "http://127.0.0.1:8080/v1",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 4096,
+					maxTokens: 1024,
+				},
+			],
+			checkedAt: Date.now(),
+		};
+
+		const models = await refreshHook(pi)(
+			refreshContext({ allowNetwork: false, force: true, stored: stored as never }),
+		);
+
+		// Nothing is known in memory, so the stored list is the source. The other
+		// instance's model must not land in this catalog; an entry that names no
+		// provider is kept, because pi keys the store per provider.
+		expect(models.map((m) => m.id)).toEqual(["provider-less", "model-1"]);
+	});
+
+	it("warns when pi refuses to store the catalog", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const models = await refreshHook(pi)(refreshContext({ force: true, publish: async () => false }));
+
+		expect(models.map((m) => m.id)).toEqual(["model-1"]);
+		expect(warn).toHaveBeenCalledTimes(1);
+		expect(String(warn.mock.calls[0][0])).toContain("did not store");
+		warn.mockRestore();
+	});
+
+	it("names the persisted copy by model id when the listing carries display names", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([
+			createEntry({ id: "model-b", name: "Second model" }),
+			createEntry({ id: "model-a", name: "First model" }),
+		]);
+		mockFetch((url) =>
+			String(url).endsWith("/running")
+				? jsonResponse({
+						running: [
+							{ model: "model-a", state: "ready" },
+							{ model: "model-b", state: "starting" },
+						],
+					})
+				: jsonResponse({}),
+		);
+
+		const result = await provider.fetchInstanceModels(createInstance());
+
+		// Tagged names are for the picker only; the persistable copy keeps the
+		// engine's own name for each id, in listing order.
+		expect(result.models.map((m) => m.name)).toEqual(["Second model [🟡 starting]", "First model [🟢 running]"]);
+		expect(result.cleanModels.map((m) => [m.id, m.name])).toEqual([
+			["model-b", "Second model"],
+			["model-a", "First model"],
+		]);
+	});
+
 	it("passes the caller's cancellation to the model fetch", async () => {
 		const { provider, client } = await loadFresh();
 		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
@@ -847,5 +1156,18 @@ describe("refreshModels hook", () => {
 		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
 		const models = await refreshHook(pi)(refreshContext({ force: true }));
 		expect(models.map((m) => m.name)).toEqual(["model-1"]);
+	});
+});
+
+describe("publishedModelIds", () => {
+	it("reports the ids the last successful probe published", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" }), createEntry({ id: "model-2" })]);
+		stubEmptyRunning();
+
+		await provider.fetchInstanceModels(createInstance({ id: "instance-a" }));
+
+		expect([...provider.publishedModelIds("instance-a")]).toEqual(["model-1", "model-2"]);
+		expect([...provider.publishedModelIds("never-probed")]).toEqual([]);
 	});
 });

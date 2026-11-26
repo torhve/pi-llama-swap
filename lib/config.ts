@@ -99,6 +99,10 @@ function normalizeConnection(raw: Record<string, unknown>): Partial<LlamaSwapIns
 	if (overrides) {
 		out.contextOverrides = overrides;
 	}
+	const maxTokensOverrides = normalizeOverrides(raw.maxTokensOverrides);
+	if (maxTokensOverrides) {
+		out.maxTokensOverrides = maxTokensOverrides;
+	}
 	if (typeof raw.preserveThinking === "boolean") {
 		out.preserveThinking = raw.preserveThinking;
 	}

@@ -49,7 +49,11 @@ describe("provider refresh through pi's ModelRuntime", () => {
 			[],
 		);
 
-		await runtime.refresh({ providers: ["llama-swap"], signal: AbortSignal.timeout(5_000) });
+		await runtime.refresh({
+			providers: ["llama-swap"],
+			force: true,
+			signal: AbortSignal.timeout(5_000),
+		});
 		expect(runtime.getAvailableSnapshot().map((m) => m.id)).toEqual(["model-1"]);
 
 		// llama-swap gained a model. pi passes force+allowNetwork for an explicit
@@ -63,5 +67,46 @@ describe("provider refresh through pi's ModelRuntime", () => {
 			signal: AbortSignal.timeout(5_000),
 		});
 		expect(runtime.getAvailableSnapshot().map((m) => m.id)).toEqual(["model-1", "model-2"]);
+	});
+
+	it("restores the persisted catalog offline through pi's real runtime", async () => {
+		const { mkdtempSync } = await import("node:fs");
+		const { join } = await import("node:path");
+		const { tmpdir } = await import("node:os");
+		const runtime = await ModelRuntime.create({
+			modelsPath: null,
+			authPath: join(mkdtempSync(tmpdir()), "auth.json"),
+			refreshOnCreate: true,
+		});
+
+		stubLlamaSwap(["model-1"]);
+		registerLlamaSwapProvider(
+			{
+				registerProvider: (id: string, config: unknown) => runtime.registerProvider(id, config as never),
+				unregisterProvider: (id: string) => runtime.unregisterProvider(id),
+			} as never,
+			createInstance({ apiKey: "test-key" }),
+			[],
+		);
+
+		await runtime.refresh({
+			providers: ["llama-swap"],
+			force: true,
+			signal: AbortSignal.timeout(5_000),
+		});
+		expect(runtime.getAvailableSnapshot().map((m) => m.id)).toEqual(["model-1"]);
+
+		// The extension persisted the catalog through the real models store. An
+		// offline refresh must re-serve it from that snapshot, not the live probe.
+		stubLlamaSwap([]);
+		await runtime.refresh({
+			providers: ["llama-swap"],
+			allowNetwork: false,
+			signal: AbortSignal.timeout(5_000),
+		});
+		const snapshot = runtime.getAvailableSnapshot();
+		expect(snapshot.map((m) => m.id)).toEqual(["model-1"]);
+		// The persisted snapshot carries no running tags.
+		expect(snapshot[0].name).toBe("model-1");
 	});
 });

@@ -4,7 +4,7 @@
 
 import { withAbortTimeout } from "./abort.js";
 import type { DetectedEngine, LlamaSwapInstance, ModelCapabilities, OpenAIModelEntry } from "./types.js";
-import { buildServerOrigin } from "./url.js";
+import { buildManagementBaseUrl } from "./url.js";
 
 /** Default context when llama-swap APIs do not report one (256K). */
 export const DEFAULT_CONTEXT_WINDOW = 262_144;
@@ -68,6 +68,32 @@ function toPositiveInt(value: unknown): number | undefined {
 		return n > 0 ? n : undefined;
 	}
 	return undefined;
+}
+
+/**
+ * Resolves the max output-token override for a model id from a prefix map.
+ * Keys are matched as prefixes (a model id matches any key it starts with);
+ * the longest matching key wins, so `llama-3` beats `llama` for `llama-3-8b`.
+ * @param overrides - Prefix map from the instance config.
+ * @param modelId - Model id to resolve.
+ * @returns The override in tokens, or undefined when nothing matches.
+ */
+export function resolvePrefixOverride(
+	overrides: Record<string, number> | undefined,
+	modelId: string,
+): number | undefined {
+	if (!overrides) {
+		return undefined;
+	}
+	let best: number | undefined;
+	let bestLength = 0;
+	for (const [key, value] of Object.entries(overrides)) {
+		if (key && modelId.startsWith(key) && key.length > bestLength) {
+			best = value;
+			bestLength = key.length;
+		}
+	}
+	return best;
 }
 
 /**
@@ -400,18 +426,18 @@ interface RunningModelInfo {
  * from that probe — the one answer that proves an engine rejected the name — and only for a model
  * `/running` reported ready, because `/upstream` honours no `autoload=false`. Only already-running
  * models are queried, so no model swap is started that could block Pi startup.
- * @param serverOrigin - llama-swap root URL (no `/v1`).
+ * @param managementBase - llama-swap management base URL (mounted path, no `/v1`).
  * @param apiKey - Optional Bearer token.
  * @param signal - Optional caller abort signal; an abort leaves the map partial or empty.
  * @returns Map of model id → discovered info.
  */
 async function loadRunningModelInfo(
-	serverOrigin: string,
+	managementBase: string,
 	apiKey?: string,
 	signal?: AbortSignal,
 ): Promise<Map<string, RunningModelInfo>> {
 	const result = new Map<string, RunningModelInfo>();
-	const url = `${serverOrigin.replace(/\/$/, "")}/running`;
+	const url = `${managementBase}/running`;
 	const headers: Record<string, string> = { Accept: "application/json" };
 	if (apiKey) {
 		headers.Authorization = `Bearer ${apiKey}`;
@@ -437,7 +463,6 @@ async function loadRunningModelInfo(
 		return result;
 	}
 
-	const origin = serverOrigin.replace(/\/$/, "");
 	await Promise.all(
 		(payload.running ?? []).map(async (proc) => {
 			if (!proc.model) {
@@ -460,7 +485,7 @@ async function loadRunningModelInfo(
 			let engineRejectedName = false;
 			if (!props) {
 				const probe = await probeProps(
-					`${origin}/props?model=${encodeURIComponent(proc.model)}&autoload=false`,
+					`${managementBase}/props?model=${encodeURIComponent(proc.model)}&autoload=false`,
 					headers,
 					signal,
 				);
@@ -468,9 +493,8 @@ async function loadRunningModelInfo(
 				engineRejectedName = probe.status === 404;
 			}
 			if (!props && engineRejectedName && proc.state === "ready") {
-				props = (
-					await probeProps(`${origin}/upstream/${encodeURIComponent(proc.model)}/props`, headers, signal)
-				).props;
+				const upstreamPropsUrl = `${managementBase}/upstream/${encodeURIComponent(proc.model)}/props`;
+				props = (await probeProps(upstreamPropsUrl, headers, signal)).props;
 			}
 
 			let ctx: number | undefined = toPositiveInt(props?.default_generation_settings?.n_ctx);
@@ -503,8 +527,9 @@ async function loadRunningModelInfo(
 export async function buildModelLimits(
 	entries: OpenAIModelEntry[],
 	config: LlamaSwapInstance,
-	overrides?: Record<string, number>,
+	contextOverrides?: Record<string, number>,
 	signal?: AbortSignal,
+	maxTokensOverrides?: Record<string, number>,
 ): Promise<{
 	contextByModel: Map<string, number>;
 	maxTokensByModel: Map<string, number>;
@@ -548,9 +573,9 @@ export async function buildModelLimits(
 
 	/** Models whose engine signals thinking support; a silent engine stays out. */
 	const reasoningByModel = new Map<string, boolean>();
-	const serverOrigin = buildServerOrigin(config);
-	const skipModels = overrides ? new Set(Object.keys(overrides)) : undefined;
-	const running = await loadRunningModelInfo(serverOrigin, config.apiKey, signal);
+	const managementBase = buildManagementBaseUrl(config);
+	const skipModels = contextOverrides ? new Set(Object.keys(contextOverrides)) : undefined;
+	const running = await loadRunningModelInfo(managementBase, config.apiKey, signal);
 	for (const [id, info] of running) {
 		// ponyail: models with context overrides keep their user-chosen size
 		if (!skipModels?.has(id) && info.ctx) {
@@ -609,9 +634,18 @@ export async function buildModelLimits(
 	}
 
 	// ponyail: user overrides beat all discovered values
-	if (overrides) {
-		for (const [id, ctx] of Object.entries(overrides)) {
+	if (contextOverrides) {
+		for (const [id, ctx] of Object.entries(contextOverrides)) {
 			contextByModel.set(id, ctx);
+		}
+	}
+	// ponyail: user max-token overrides beat all discovered values; keys are prefixes
+	if (maxTokensOverrides) {
+		for (const entry of entries) {
+			const override = resolvePrefixOverride(maxTokensOverrides, entry.id);
+			if (override !== undefined) {
+				maxTokensByModel.set(entry.id, override);
+			}
 		}
 	}
 
