@@ -8,6 +8,15 @@ is staging for the next release. See `AGENTS.md` for the rules.
 
 ## Unreleased
 
+- Watch the `/api/events` status stream of one instance instead of every configured one: the
+  instance behind the model you selected. A multi-instance config pays a single connection, and a
+  provider you are not using no longer reconnects when it is down or wakes your picker when it is
+  not. Switching to a model of another llama-swap instance moves the stream; switching to a model
+  of another provider closes it. Trade-off: the status tags (`[🟢 running]`, `[🟡 starting]`) of a
+  provider you are not using stay as the last catalog probe left them, so they refresh when you
+  switch to that provider or when a catalog refresh runs — opening `/model`, `/models`,
+  `pi update --models`, or `/llama-swap-refresh`.
+
 ## 0.4.0 — 2026-11-26
 
 - The catalog refresh hook now honours `context.allowNetwork`. Pi passes `allowNetwork: false`

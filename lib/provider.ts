@@ -52,6 +52,18 @@ export function publishedModelIds(instanceId: string): ReadonlySet<string> {
 }
 
 /**
+ * True when this process registered `providerId` as a llama-swap instance, so
+ * a caller can judge a pi provider id without reading the config file. An
+ * instance later dropped from the config stays listed until the process exits:
+ * a user of this predicate must still check the id against the loaded config.
+ * @param providerId - Provider id a pi model names.
+ * @returns Whether this extension owns that provider.
+ */
+export function isLlamaSwapProviderId(providerId: string): boolean {
+	return registeredIds.has(providerId);
+}
+
+/**
  * Instance ids currently registered with a ` [⛔ down]` tag. While down,
  * repeated failed refreshes skip re-registering the (stable) tagged list to
  * avoid unregister/register churn on every re-probe.

@@ -11,7 +11,8 @@ import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding
 
 import { configPath, loadConfig, saveContextOverride } from "./lib/config.js";
 import { createBatcher, startStatusWatcher } from "./lib/events.js";
-import { publishedModelIds, refreshProvider } from "./lib/provider.js";
+import { isLlamaSwapProviderId, refreshProvider } from "./lib/provider.js";
+import { createStatusWatchManager } from "./lib/status-watch.js";
 import type { LlamaSwapConfig, RefreshResult } from "./lib/types.js";
 
 /** Warns about an unloadable config file at most once per session. */
@@ -36,6 +37,16 @@ async function loadConfigSafe(
 		}
 		return undefined;
 	}
+}
+
+/**
+ * Resolves a pi provider id to the llama-swap instance id it names: pi's
+ * provider id is the instance id, so this needs no config read.
+ * @param provider - Provider id of the selected model, if one is selected.
+ * @returns The instance id, or null when the model is not ours to watch.
+ */
+function instanceIdOfProvider(provider: string | undefined): string | null {
+	return provider && isLlamaSwapProviderId(provider) ? provider : null;
 }
 
 /**
@@ -88,21 +99,13 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 
 	// Model status tags driven by llama-swap's /api/events stream: a state
 	// change re-registers the providers, so the picker tags an upstream as
-	// starting/ready without waiting for the next response. Each watcher reports
-	// its own instance; one shared debounce turns a burst across instances into
-	// a single refresh, and a change to a model this instance never published
-	// does not trigger one at all.
+	// starting/ready without waiting for the next response. One watcher runs,
+	// for the instance that owns the selected model: a multi-instance config
+	// pays one SSE connection, and an idle instance — live or dead — stays
+	// quiet. One shared debounce turns a burst of reports into a single
+	// refresh, and a change to a model this instance never published does not
+	// trigger one at all.
 	const STATUS_DEBOUNCE_MS = 300;
-	const statusWatchers: Array<() => void> = [];
-	let statusAbort: AbortController | undefined;
-
-	const stopStatusWatchers = () => {
-		statusAbort?.abort();
-		statusAbort = undefined;
-		for (const cleanup of statusWatchers) cleanup();
-		statusWatchers.length = 0;
-		statusRefreshes.cancel();
-	};
 
 	const runStatusRefresh = () => {
 		void (async () => {
@@ -122,56 +125,30 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 		});
 	};
 
-	// One refresh per burst, however many instance watchers report in it.
+	// One refresh per burst: a stream that reports twice inside the window refreshes once.
 	const statusRefreshes = createBatcher(STATUS_DEBOUNCE_MS, runStatusRefresh);
 
-	const startStatusWatchers = () => {
-		stopStatusWatchers();
-		// A fresh controller per start: a stopped one cannot be restarted.
-		const abort = new AbortController();
-		statusAbort = abort;
-		void (async () => {
-			const watchConfig = await loadConfigSafe(undefined);
-			if (!watchConfig || abort.signal.aborted) return;
-			for (const instance of watchConfig.instances) {
-				statusWatchers.push(
-					startStatusWatcher(instance, {
-						signal: abort.signal,
-						logger: (message) => console.warn(`[llama-swap] ${instance.id} status stream: ${message}`),
-						onModelStateChanged: (changed, fullSnapshot) => {
-							// A full snapshot is a reconciliation or a model leaving the
-							// list; the latter names no vanished id, so it always counts.
-							// A diff of a llama-swap snapshot may carry models this
-							// instance never published — a peer, or an idle upstream you
-							// do not list — and those must not wake the picker. Nothing
-							// published yet: assume any change matters.
-							if (!fullSnapshot) {
-								const published = publishedModelIds(instance.id);
-								if (published.size > 0 && !changed.some((entry) => published.has(entry.id))) {
-									return;
-								}
-							}
-							statusRefreshes.schedule();
-						},
-					}),
-				);
-			}
-		})().catch((err) => {
-			console.warn(
-				`[llama-swap] failed to start the status stream: ${err instanceof Error ? err.message : String(err)}`,
-			);
-		});
-	};
+	// One status stream, pointed at the instance that owns the selected model.
+	// The manager stops the previous watcher before it looks the next instance
+	// up, so a quick model switch cannot leave two streams running.
+	const statusWatch = createStatusWatchManager({
+		loadConfig: () => loadConfigSafe(undefined),
+		startStatusWatcher,
+		logger: (message) => console.warn(`[llama-swap] ${message}`),
+		onTrigger: () => statusRefreshes.schedule(),
+		onCancel: () => statusRefreshes.cancel(),
+	});
 
 	// Watching is interactive-only: in print/json/list-models modes the process
 	// must not hold an SSE connection, and the picker does not exist to tag.
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
-		startStatusWatchers();
+		// No model selected, or a model of another provider: watch nothing.
+		statusWatch.sync(instanceIdOfProvider(ctx.model?.provider));
 	});
 
 	pi.on("session_shutdown", () => {
-		stopStatusWatchers();
+		statusWatch.stop();
 	});
 
 	// A llama-swap upstream is started by the first provider request. Refresh
@@ -221,8 +198,16 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 	let lastPreWarmAt = 0;
 	pi.on("model_select", (event, ctx) => {
 		const model = event.model;
+		// One guard covers both paths below: a same-provider switch changes
+		// nothing for the watcher and nothing for the pre-warm. Both run ahead
+		// of the cooldown, which gates the pre-warm refresh only.
 		if (model.provider === event.previousModel?.provider) {
 			return;
+		}
+		// Watching stays interactive-only, so a print or rpc session never holds
+		// an SSE connection; the HTTP pre-warm probe still runs in every mode.
+		if (ctx.mode === "tui") {
+			statusWatch.sync(instanceIdOfProvider(model.provider));
 		}
 		const now = Date.now();
 		if (now - lastPreWarmAt < PRE_WARM_COOLDOWN_MS) {

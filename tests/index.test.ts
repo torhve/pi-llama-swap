@@ -6,10 +6,16 @@ const { loadConfigMock, saveContextOverrideMock, configPathMock } = vi.hoisted((
 	configPathMock: vi.fn(() => "/fake/home/.pi/agent/pi-llama-swap.json"),
 }));
 
-const { refreshProviderMock, publishedModelIdsMock } = vi.hoisted(() => ({
-	refreshProviderMock: vi.fn(),
-	publishedModelIdsMock: vi.fn(() => new Set<string>()),
-}));
+const { refreshProviderMock, publishedModelIdsMock, isLlamaSwapProviderIdMock } = vi.hoisted(() => {
+	// Instance ids this process registered as llama-swap providers. The extension
+	// classifies a selected model through the provider module, not the config.
+	const llamaSwapIds = new Set(["llama-swap", "swap-a", "swap-b"]);
+	return {
+		refreshProviderMock: vi.fn(),
+		publishedModelIdsMock: vi.fn(() => new Set<string>()),
+		isLlamaSwapProviderIdMock: vi.fn((id: string) => llamaSwapIds.has(id)),
+	};
+});
 
 vi.mock("../lib/config.js", () => ({
 	loadConfig: loadConfigMock,
@@ -20,6 +26,7 @@ vi.mock("../lib/config.js", () => ({
 vi.mock("../lib/provider.js", () => ({
 	refreshProvider: refreshProviderMock,
 	publishedModelIds: publishedModelIdsMock,
+	isLlamaSwapProviderId: isLlamaSwapProviderIdMock,
 }));
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -388,15 +395,14 @@ interface WatcherStub {
 }
 
 /**
- * Boots the extension with two instances and a stubbed status stream.
- * @param published - Model ids the instance is treated as having published.
+ * Boots the extension with two instances and a stubbed status stream. A stream
+ * only appears for the instance a TUI session selects.
  */
-async function bootWatchers(published: string[] = ["model-1"]) {
+async function bootWatchers() {
 	loadConfigMock.mockResolvedValue({
 		instances: [createInstance({ id: "swap-a" }), createInstance({ id: "swap-b", port: 8081 })],
 	});
 	refreshProviderMock.mockResolvedValue(OK_REFRESH);
-	publishedModelIdsMock.mockReturnValue(new Set(published));
 	const watchers: WatcherStub[] = [];
 	startStatusWatcherMock.mockImplementation((instance: { id: string }, options: any) => {
 		const cleanup = vi.fn();
@@ -413,83 +419,166 @@ async function bootWatchers(published: string[] = ["model-1"]) {
 	return { pi, watchers };
 }
 
-const tuiCtx = () => ({ ...createMockCtx(), mode: "tui" });
-const printCtx = () => ({ ...createMockCtx(), mode: "print" });
+const tuiCtx = (provider?: string) => ({
+	...createMockCtx(undefined, provider ? { provider, id: "model-1" } : undefined),
+	mode: "tui",
+});
+const printCtx = (provider?: string) => ({
+	...createMockCtx(undefined, provider ? { provider, id: "model-1" } : undefined),
+	mode: "print",
+});
 
 /** Lets a pending status refresh window elapse. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 400));
 
+/** Instance ids of the streams still running. */
+const liveIds = (list: WatcherStub[]) => list.filter((w) => !w.signal.aborted).map((w) => w.instanceId);
+
+const selectModel = (provider: string, previousProvider: string) => ({
+	type: "model_select",
+	model: { provider, id: "m1" },
+	previousModel: { provider: previousProvider },
+});
+
 describe("status stream wiring", () => {
-	it("watches every instance in the interactive session only", async () => {
+	it("watches the selected instance in the interactive session only", async () => {
 		const { pi, watchers } = await bootWatchers();
 		expect(watchers).toEqual([]);
 
-		await emit(pi, "session_start", { reason: "startup" }, printCtx());
+		await emit(pi, "session_start", { reason: "startup" }, printCtx("swap-a"));
 		expect(startStatusWatcherMock).not.toHaveBeenCalled();
 
-		await emit(pi, "session_start", { reason: "new" }, tuiCtx());
-		expect(watchers.map((w) => w.instanceId)).toEqual(["swap-a", "swap-b"]);
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual(["swap-a"]));
 	});
 
-	it("replaces the watchers of a previous start with live ones", async () => {
+	it("never watches an instance the session does not select", async () => {
 		const { pi, watchers } = await bootWatchers();
-		await emit(pi, "session_start", { reason: "new" }, tuiCtx());
-		const firstRound = watchers.map((w) => w.cleanup);
-		expect(firstRound[0].mock.calls.length).toBe(0);
 
-		// A second session_start must clean up the old stream and get a signal
-		// that is not already aborted, or the new watcher never connects.
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		// Past the refresh window: a second stream for swap-b would be recorded.
+		await settle();
+
+		expect(watchers.map((w) => w.instanceId)).toEqual(["swap-a"]);
+	});
+
+	it("starts no watcher for another provider or with no model selected", async () => {
+		const { pi, watchers } = await bootWatchers();
+
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("anthropic"));
 		await emit(pi, "session_start", { reason: "resume" }, tuiCtx());
-		expect(firstRound[0]).toHaveBeenCalledTimes(1);
-		// The replaced round is the aborted one; reusing it would kill the new stream.
-		expect(watchers.slice(0, 2).every((w) => w.signal.aborted)).toBe(true);
-		expect(watchers.length).toBe(4);
-		const lastRound = watchers.slice(2);
-		expect(lastRound.map((w) => w.instanceId)).toEqual(["swap-a", "swap-b"]);
-		expect(lastRound.every((w) => !w.signal.aborted)).toBe(true);
+		await settle();
+
+		expect(startStatusWatcherMock).not.toHaveBeenCalled();
+		expect(watchers).toEqual([]);
 	});
 
-	it("coalesces a burst from every instance into one refresh", async () => {
+	it("starts no watcher on a model_select outside the TUI, but still pre-warms", async () => {
 		const { pi, watchers } = await bootWatchers();
-		await emit(pi, "session_start", { reason: "new" }, tuiCtx());
 		const base = refreshProviderMock.mock.calls.length;
 
-		// Both instances report the same beat: one pass, not two.
-		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
-		watchers[1].onStateChanged([{ id: "model-1", state: "starting" }], false);
+		emit(pi, "model_select", selectModel("swap-a", "anthropic"), printCtx("swap-a"));
+		await vi.waitFor(() => expect(refreshProviderMock.mock.calls.length).toBe(base + 1));
 		await settle();
 
-		expect(refreshProviderMock.mock.calls.length).toBe(base + 1);
+		expect(startStatusWatcherMock).not.toHaveBeenCalled();
+		expect(watchers).toEqual([]);
 	});
 
-	it("ignores a diff of models this instance never published", async () => {
-		const { pi, watchers } = await bootWatchers(["model-1"]);
-		await emit(pi, "session_start", { reason: "new" }, tuiCtx());
-		const base = refreshProviderMock.mock.calls.length;
+	it("keeps the stream alive when a new session selects the same instance", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
 
-		// A peer or an unlisted upstream changing state is none of our business.
-		watchers[0].onStateChanged([{ id: "someone-else", state: "ready" }], false);
+		// pi shuts the previous extension instance down before it starts the
+		// next one, so a second session_start is not a reason to reconnect.
+		await emit(pi, "session_start", { reason: "resume" }, tuiCtx("swap-a"));
 		await settle();
 
+		expect(watchers).toHaveLength(1);
+		expect(watchers[0].cleanup).not.toHaveBeenCalled();
+		expect(liveIds(watchers)).toEqual(["swap-a"]);
+	});
+
+	it("stops the stream when a new session selects no llama-swap model", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
+
+		await emit(pi, "session_start", { reason: "resume" }, tuiCtx("anthropic"));
+		await settle();
+
+		expect(watchers[0].cleanup).toHaveBeenCalledTimes(1);
+		expect(liveIds(watchers)).toEqual([]);
+	});
+
+	it("moves the stream to the instance of a switched model", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
+
+		emit(pi, "model_select", selectModel("swap-b", "swap-a"), tuiCtx("swap-b"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual(["swap-b"]));
+
+		expect(watchers.map((w) => w.instanceId)).toEqual(["swap-a", "swap-b"]);
+		expect(watchers[0].cleanup).toHaveBeenCalledTimes(1);
+	});
+
+	it("stops the stream when the session switches to another provider", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
+
+		emit(pi, "model_select", selectModel("anthropic", "swap-a"), tuiCtx("anthropic"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual([]));
+
+		expect(watchers[0].cleanup).toHaveBeenCalledTimes(1);
+		expect(startStatusWatcherMock).toHaveBeenCalledTimes(1);
+	});
+
+	it("changes nothing on a same-provider switch", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
+
+		emit(pi, "model_select", selectModel("swap-a", "swap-a"), tuiCtx("swap-a"));
+		await settle();
+
+		expect(watchers).toHaveLength(1);
+		expect(watchers[0].cleanup).not.toHaveBeenCalled();
+	});
+
+	it("moves the stream even while the pre-warm cooldown blocks the refresh", async () => {
+		const { pi, watchers } = await bootWatchers();
+		emit(pi, "model_select", selectModel("swap-a", "anthropic"), tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual(["swap-a"]));
+		const base = refreshProviderMock.mock.calls.length;
+
+		emit(pi, "model_select", selectModel("swap-b", "swap-a"), tuiCtx("swap-b"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual(["swap-b"]));
+
+		// The cooldown gated the pre-warm probe, not the watcher.
 		expect(refreshProviderMock.mock.calls.length).toBe(base);
 	});
 
-	it("refreshes on a full snapshot even when it names no published model", async () => {
-		const { pi, watchers } = await bootWatchers(["model-1"]);
-		await emit(pi, "session_start", { reason: "new" }, tuiCtx());
+	it("coalesces a burst of reports into one refresh", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
 		const base = refreshProviderMock.mock.calls.length;
 
-		// A removal carries no id of the model that vanished, so the watcher
-		// marks the snapshot full and it must not be filtered away.
-		watchers[0].onStateChanged([{ id: "someone-else", state: "ready" }], true);
+		// The same beat reported twice inside the window: one pass, not two.
+		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
+		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
 		await settle();
 
 		expect(refreshProviderMock.mock.calls.length).toBe(base + 1);
 	});
 
-	it("cancels a pending refresh and closes the streams on shutdown", async () => {
+	it("cancels a pending refresh and closes the stream on shutdown", async () => {
 		const { pi, watchers } = await bootWatchers();
-		await emit(pi, "session_start", { reason: "new" }, tuiCtx());
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
 		const base = refreshProviderMock.mock.calls.length;
 
 		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
