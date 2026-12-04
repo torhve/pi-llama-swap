@@ -144,6 +144,24 @@ export function detectReasoning(props: LlamaServerProps): boolean | undefined {
 	return false;
 }
 
+/** The `reasoning_effort` tier names a Qwen chat template can quote. */
+const EFFORT_TIER_NAMES = ["low", "medium", "high", "xhigh"] as const;
+
+/**
+ * Returns the `reasoning_effort` tier names a chat template quotes, in tier
+ * order, or undefined when the template names no effort vocabulary. Qwen4
+ * templates quote `low`, `high`, `xhigh` and no `medium`; older Qwen templates
+ * quote `low`, `medium`, `high`. The list is what the template text shows, so
+ * a template that never quotes a tier gives no answer.
+ * @param template - `chat_template` from /props, when the engine reports one.
+ */
+export function detectReasoningEfforts(template: string | undefined): string[] | undefined {
+	if (!template || !/\breasoning_effort\b/.test(template)) {
+		return undefined;
+	}
+	const tiers = EFFORT_TIER_NAMES.filter((name) => new RegExp(`["']${name}["']`).test(template));
+	return tiers.length > 0 ? tiers : undefined;
+}
 /**
  * Returns whether the engine accepts `POST /v1/answer_now` to end a running
  * reply's thinking. Basalt advertises it as `basalt.capabilities` in /props.
@@ -535,6 +553,7 @@ export async function buildModelLimits(
 	maxTokensByModel: Map<string, number>;
 	imageInputByModel: Map<string, boolean>;
 	reasoningByModel: Map<string, boolean>;
+	reasoningEffortsByModel: Map<string, string[]>;
 	detectedByModel: Map<string, ModelCapabilities>;
 	/** llama-swap process state per model id (from GET /running). */
 	runningStateByModel: Map<string, string>;
@@ -573,6 +592,8 @@ export async function buildModelLimits(
 
 	/** Models whose engine signals thinking support; a silent engine stays out. */
 	const reasoningByModel = new Map<string, boolean>();
+	/** The `reasoning_effort` values a model's chat template lists; a template that names none stays out. */
+	const reasoningEffortsByModel = new Map<string, string[]>();
 	const managementBase = buildManagementBaseUrl(config);
 	const skipModels = contextOverrides ? new Set(Object.keys(contextOverrides)) : undefined;
 	const running = await loadRunningModelInfo(managementBase, config.apiKey, signal);
@@ -597,11 +618,18 @@ export async function buildModelLimits(
 			if (reasoning === true) {
 				reasoningByModel.set(id, true);
 			}
+			const efforts = detectReasoningEfforts(info.props.chat_template);
+			if (efforts !== undefined) {
+				reasoningEffortsByModel.set(id, efforts);
+			}
 			// A model that gave no reasoning signal is recorded without one, so a
 			// later pass cannot overwrite what the cache already knows about it.
 			const caps: ModelCapabilities = { imageInput };
 			if (reasoning !== undefined) {
 				caps.reasoning = reasoning;
+			}
+			if (efforts !== undefined) {
+				caps.reasoningEfforts = efforts;
 			}
 			const answerNow = detectAnswerNow(info.props);
 			if (answerNow !== undefined) {
@@ -658,6 +686,9 @@ export async function buildModelLimits(
 			if (caps.imageInput === true && !imageInputByModel.has(id)) {
 				imageInputByModel.set(id, true);
 			}
+			if (caps.reasoningEfforts !== undefined && !reasoningEffortsByModel.has(id)) {
+				reasoningEffortsByModel.set(id, caps.reasoningEfforts);
+			}
 		}
 	}
 
@@ -666,6 +697,7 @@ export async function buildModelLimits(
 		maxTokensByModel,
 		imageInputByModel,
 		reasoningByModel,
+		reasoningEffortsByModel,
 		detectedByModel,
 		runningStateByModel,
 	};

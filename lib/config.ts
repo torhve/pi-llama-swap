@@ -188,6 +188,12 @@ function normalizeCapabilities(value: unknown): Record<string, ModelCapabilities
 		if (typeof record.reasoning === "boolean") {
 			entry.reasoning = record.reasoning;
 		}
+		if (
+			Array.isArray(record.reasoningEfforts) &&
+			record.reasoningEfforts.every((v) => typeof v === "string" && v !== "")
+		) {
+			entry.reasoningEfforts = [...(record.reasoningEfforts as string[])];
+		}
 		if (typeof record.imageInput === "boolean") {
 			entry.imageInput = record.imageInput;
 		}
@@ -423,6 +429,12 @@ async function saveModelCapabilitiesLocked(instanceId: string, caps: Record<stri
 			}
 			if (previous?.reasoning === true && discovered.reasoning !== true) {
 				merged.reasoning = true;
+			}
+			// The effort vocabulary comes from the template text, which /props
+			// returns whole or not at all. A props read that named no template
+			// must not erase the vocabulary the cache already knows.
+			if (previous?.reasoningEfforts !== undefined && discovered.reasoningEfforts === undefined) {
+				merged.reasoningEfforts = previous.reasoningEfforts;
 			}
 			// answerNow and engine get no stale-true rule. A props read that returned
 			// nothing records neither field, so a value that arrives here came from a

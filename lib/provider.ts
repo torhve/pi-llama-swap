@@ -81,6 +81,41 @@ const lastProbeByInstance = new Map<string, { at: number; models: ProviderModelC
 /** Window in which a catalog refresh reuses the last probe. `force` bypasses it. */
 const REFRESH_REUSE_WINDOW_MS = 1_000;
 
+/** The pi thinking levels this extension maps, "off" excluded (it omits the kwarg). */
+const MAPPED_THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
+
+/**
+ * Builds the pi thinking level → `reasoning_effort` map for one model.
+ * With no effort vocabulary from the template, the default vocabulary is the
+ * one this extension shipped before it read the template: `low`, `medium`,
+ * `xhigh`. A vocabulary that lists the level sends it; a vocabulary that
+ * omits it sends the highest listed tier below it, so pi's `medium` never
+ * sends a value a Qwen4 template does not list.
+ * @param efforts - The `reasoning_effort` values the model's template lists.
+ * @returns Map from pi thinking level to the effort value to send.
+ */
+export function buildThinkingLevelMap(efforts: string[] | undefined): Record<string, string> {
+	// The default reproduces the mapping this extension shipped before it read
+	// the template: low, medium, and the top tier the template calls xhigh.
+	const vocabulary = efforts && efforts.length > 0 ? efforts : ["low", "medium", "xhigh"];
+	const out: Record<string, string> = {};
+	for (const level of MAPPED_THINKING_LEVELS) {
+		let value: string | undefined;
+		if (level === "high") {
+			// pi's high is the template's top tier, whatever the template calls it.
+			value = vocabulary.at(-1);
+		} else if (level === "medium") {
+			value = vocabulary.includes("medium") ? "medium" : (vocabulary.at(-2) ?? vocabulary[0]);
+		} else {
+			value = vocabulary.includes("low") ? "low" : vocabulary[0];
+		}
+		if (value !== undefined) {
+			out[level] = value;
+		}
+	}
+	return out;
+}
+
 /**
  * Maps OpenAI model entries to pi provider model definitions.
  * @param entries - Models from GET /v1/models.
@@ -93,6 +128,8 @@ const REFRESH_REUSE_WINDOW_MS = 1_000;
  * @param runningStateByModel - llama-swap process state per model id (GET /running).
  * @param preserveThinkingByModel - Resolved preserve-thinking setting per model id
  *   (`false` = stop replaying past thinking; absent or true = today's behaviour).
+ * @param reasoningEffortsByModel - The `reasoning_effort` values each model's chat
+ *   template lists; absent leaves the default low/medium/xhigh mapping.
  * @returns Pi-compatible model configs.
  */
 export function mapOpenAIModelsToPi(
@@ -103,6 +140,7 @@ export function mapOpenAIModelsToPi(
 	reasoningByModel: Map<string, boolean>,
 	runningStateByModel?: Map<string, string>,
 	preserveThinkingByModel?: Map<string, boolean>,
+	reasoningEffortsByModel?: Map<string, string[]>,
 ): ProviderModelConfig[] {
 	return entries.map((model) => {
 		const contextWindow = resolveContextWindow(model.id, contextByModel);
@@ -127,12 +165,10 @@ export function mapOpenAIModelsToPi(
 						// Map pi thinking levels to the chat template's reasoning_effort
 						// vocabulary. llama-server renders these into the template, which
 						// picks the effort tier. "off" is omitted (see thinking.enabled).
-						thinkingLevelMap: {
-							minimal: "low",
-							low: "low",
-							medium: "medium",
-							high: "xhigh",
-						},
+						// The vocabulary comes from the model's chat template when /props
+						// named one: Qwen4 templates list low/high/xhigh and no medium,
+						// so their pi levels collapse onto the tiers the template knows.
+						thinkingLevelMap: buildThinkingLevelMap(reasoningEffortsByModel?.get(model.id)),
 						compat: {
 							thinkingFormat: "chat-template" as const,
 							chatTemplateKwargs: {
@@ -365,6 +401,7 @@ export async function fetchInstanceModels(
 		maxTokensByModel,
 		imageInputByModel,
 		reasoningByModel,
+		reasoningEffortsByModel,
 		detectedByModel,
 		runningStateByModel,
 	} = await buildModelLimits(
@@ -390,6 +427,7 @@ export async function fetchInstanceModels(
 		reasoningByModel,
 		runningStateByModel,
 		preserveThinkingByModel,
+		reasoningEffortsByModel,
 	);
 	// The persistable copy: the same models with the display name taken from the
 	// source entry (never re-parsed from a tagged display string).

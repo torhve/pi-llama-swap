@@ -26,6 +26,13 @@ is staging for the next release. See `AGENTS.md` for the rules.
   the picker, or run `/llama-swap-refresh` — the same list the single status stream already
   follows. A provider recorded as down also keeps that record across a pass that did not probe it,
   so one outage warns once instead of once per pass.
+- Read the `reasoning_effort` tiers from each model's chat template: the extension reads the
+  tiers the template's text quotes, and maps pi's values onto the vocabulary it finds. A
+  Qwen4-style template that lists `low`, `high` and `xhigh` with no `medium` gets `medium` mapped
+  to `high` instead of sending a value the template does not list. Templates that name no
+  vocabulary keep the default mapping: minimal/low → `low`, medium → `medium`, high → `xhigh`.
+  The detected vocabulary is cached in `modelCapabilities.<model>.reasoningEfforts` and survives
+  a probe that reads no template.
 
 ## 0.4.0 — 2026-11-26
 

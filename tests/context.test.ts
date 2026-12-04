@@ -6,6 +6,7 @@ import {
 	detectAnswerNow,
 	detectEngine,
 	detectReasoning,
+	detectReasoningEfforts,
 	extractContextFromModelEntry,
 	extractMaxTokensFromModelEntry,
 	parseContextFromCmd,
@@ -239,6 +240,25 @@ describe("detectReasoning", () => {
 	});
 });
 
+// --- detectReasoningEfforts (unit) --------------------------------------------
+
+describe("detectReasoningEfforts", () => {
+	it("names the Qwen4 vocabulary when the template lists off/low/high/xhigh", () => {
+		const qwen4 =
+			'{%- if reasoning_effort is defined %}{%- if reasoning_effort == "off" %}...{%- elif reasoning_effort in ["low", "high", "xhigh"] %}...{%- endif %}{%- endif %}';
+		expect(detectReasoningEfforts(qwen4)).toEqual(["low", "high", "xhigh"]);
+	});
+
+	it("names the older Qwen vocabulary when the template quotes low, medium, high", () => {
+		const legacy = "{%- set effort = reasoning_effort|default('medium') %}{{ ['low','medium','high'][...] }}";
+		expect(detectReasoningEfforts(legacy)).toEqual(["low", "medium", "high"]);
+	});
+
+	it("returns undefined when the template names no effort vocabulary", () => {
+		expect(detectReasoningEfforts("{%- if enable_thinking %}")).toBeUndefined();
+		expect(detectReasoningEfforts(undefined)).toBeUndefined();
+	});
+});
 // --- detectAnswerNow (unit) --------------------------------------------------
 
 describe("detectAnswerNow", () => {
@@ -551,6 +571,20 @@ describe("buildModelLimits", () => {
 		expect(result.detectedByModel.get("model-1")?.reasoning).toBe(true);
 		expect(result.reasoningByModel.get("model-1")).toBe(true);
 	});
+	it("records reasoningEfforts from the chat template of a running model", async () => {
+		const template =
+			'{%- if reasoning_effort is defined %}{%- if reasoning_effort == "off" %}...{%- elif reasoning_effort in ["low", "high", "xhigh"] %}...{%- endif %}{%- endif %}';
+		mockFetch(
+			withRunning(
+				jsonResponse({ running: [{ model: "model-1" }] }),
+				routeProps({ "model-1": { chat_template: template } }),
+			),
+		);
+		const result = await buildModelLimits([createEntry({ id: "model-1" })], createInstance());
+
+		expect(result.reasoningEffortsByModel.get("model-1")).toEqual(["low", "high", "xhigh"]);
+		expect(result.detectedByModel.get("model-1")?.reasoningEfforts).toEqual(["low", "high", "xhigh"]);
+	});
 
 	it("detects reasoning from the chat template of a non-llama.cpp engine", async () => {
 		const template = "{%- if enable_thinking is true %}{{ reasoning_effort }}{% endif %}{{ '<think>' }}";
@@ -771,6 +805,15 @@ describe("buildModelLimits", () => {
 
 		expect(result.reasoningByModel.get("model-1")).toBe(true);
 		expect(result.imageInputByModel.get("model-1")).toBe(true);
+	});
+	it("refills reasoningEffortsByModel from the cache for a non-running model", async () => {
+		const config = createInstance({
+			modelCapabilities: { "model-1": { reasoning: true, reasoningEfforts: ["low", "high", "xhigh"] } },
+		});
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const result = await buildModelLimits([], config);
+
+		expect(result.reasoningEffortsByModel.get("model-1")).toEqual(["low", "high", "xhigh"]);
 	});
 
 	it("detects image input for an unloaded vision model from the /v1/models entry", async () => {

@@ -33,9 +33,10 @@ do not delete or weaken a test to pass one.
 `modelCapabilities` in `pi-llama-swap.json` is the best known fact per model, not a snapshot of the
 last process that ran. Live detection writes what it saw. A field that detection did not read is
 left alone, so a cached `true` or a cached `engine` survives a pass where the model was not running.
-The two exceptions are deliberate: `imageInput` and `reasoning` are never demoted from `true` by a
-silent live probe, while `engine` and `answerNow` are written only from a `/props` answer that
-actually named something.
+The exceptions are deliberate: `imageInput`, `reasoning`, and `reasoningEfforts` are never demoted
+by a silent live probe — the first two keep a cached `true`, and `reasoningEfforts` keeps the
+vocabulary a `/props` read that named no effort template would otherwise erase. `engine` and
+`answerNow` are written only from a `/props` answer that actually named something.
 
 Do not add a sampling override for any engine — no `reasoning_budget_tokens`, no other
 `samplingParams`. The operator sets the reasoning budget in the engine's own config, such as

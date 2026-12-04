@@ -475,6 +475,28 @@ describe("saveModelCapabilities", () => {
 		]);
 	});
 
+	it("keeps a cached reasoningEfforts when a fresh read names no template", async () => {
+		readFileMock.mockResolvedValue(
+			JSON.stringify({
+				instances: [
+					{
+						id: "llama-swap",
+						modelCapabilities: { "model-a": { reasoningEfforts: ["low", "high", "xhigh"] } },
+					},
+				],
+			}),
+		);
+		writeFileMock.mockResolvedValue(undefined);
+
+		await saveModelCapabilities("llama-swap", { "model-a": { contextWindow: 8192 } });
+
+		expect(lastWritten().instances).toEqual([
+			expect.objectContaining({
+				modelCapabilities: { "model-a": { reasoningEfforts: ["low", "high", "xhigh"], contextWindow: 8192 } },
+			}),
+		]);
+	});
+
 	it("keeps a cached engine when a fresh read names none", async () => {
 		readFileMock.mockResolvedValue(
 			JSON.stringify({

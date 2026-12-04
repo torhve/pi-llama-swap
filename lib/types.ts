@@ -64,6 +64,12 @@ export interface DetectedEngine {
 export interface ModelCapabilities {
 	/** Chat template supports reasoning (thinking). */
 	reasoning?: boolean;
+	/**
+	 * The `reasoning_effort` values the chat template accepts, as the template
+	 * text lists them (e.g. `["low", "high", "xhigh"]` for Qwen4). Absent means
+	 * no template named a vocabulary, and the caller keeps its default map.
+	 */
+	reasoningEfforts?: string[];
 	/** Model accepts image input. */
 	imageInput?: boolean;
 	/** Discovered context window in tokens. */

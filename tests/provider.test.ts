@@ -17,6 +17,7 @@ vi.mock("../lib/config.js", async (importOriginal) => {
 
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import {
+	buildThinkingLevelMap,
 	mapOpenAIModelsToPi,
 	NO_AUTH_API_KEY_PLACEHOLDER,
 	PROVIDER_ID,
@@ -85,6 +86,52 @@ describe("PROVIDER_ID / NO_AUTH_API_KEY_PLACEHOLDER", () => {
 	});
 });
 
+describe("buildThinkingLevelMap", () => {
+	it("uses the default vocabulary when no template named one", () => {
+		expect(buildThinkingLevelMap(undefined)).toEqual({
+			minimal: "low",
+			low: "low",
+			medium: "medium",
+			high: "xhigh",
+		});
+	});
+
+	it("treats an empty vocabulary as no vocabulary", () => {
+		expect(buildThinkingLevelMap([])).toEqual({
+			minimal: "low",
+			low: "low",
+			medium: "medium",
+			high: "xhigh",
+		});
+	});
+
+	it("collapses every level onto a single-tier vocabulary", () => {
+		expect(buildThinkingLevelMap(["low"])).toEqual({
+			minimal: "low",
+			low: "low",
+			medium: "low",
+			high: "low",
+		});
+	});
+
+	it("maps medium onto the tier below the top when the template has no medium", () => {
+		expect(buildThinkingLevelMap(["low", "high", "xhigh"])).toEqual({
+			minimal: "low",
+			low: "low",
+			medium: "high",
+			high: "xhigh",
+		});
+	});
+
+	it("keeps medium when the vocabulary lists it", () => {
+		expect(buildThinkingLevelMap(["low", "medium", "high"])).toEqual({
+			minimal: "low",
+			low: "low",
+			medium: "medium",
+			high: "high",
+		});
+	});
+});
 describe("mapOpenAIModelsToPi", () => {
 	const emptyMaps = () => ({
 		ctx: new Map<string, number>(),
@@ -162,6 +209,25 @@ describe("mapOpenAIModelsToPi", () => {
 		expect(missing.reasoning).toBe(false);
 		expect(missing.thinkingLevelMap).toBeUndefined();
 		expect(missing.compat).toBeUndefined();
+	});
+
+	it("maps thinking levels onto the effort vocabulary the template lists", () => {
+		const { ctx, max, img } = emptyMaps();
+		const reason = new Map([["m1", true]]);
+		const efforts = new Map([["m1", ["low", "high", "xhigh"]]]);
+
+		const [mapped] = mapOpenAIModelsToPi([{ id: "m1" }], ctx, max, img, reason, undefined, undefined, efforts);
+
+		expect(mapped.thinkingLevelMap).toEqual({ minimal: "low", low: "low", medium: "high", high: "xhigh" });
+	});
+	it("maps the legacy three-tier vocabulary through mapOpenAIModelsToPi unchanged", () => {
+		const { ctx, max, img } = emptyMaps();
+		const reason = new Map([["m1", true]]);
+		const efforts = new Map([["m1", ["low", "medium", "high"]]]);
+
+		const [mapped] = mapOpenAIModelsToPi([{ id: "m1" }], ctx, max, img, reason, undefined, undefined, efforts);
+
+		expect(mapped.thinkingLevelMap).toEqual({ minimal: "low", low: "low", medium: "medium", high: "high" });
 	});
 
 	it("leaves the compat block byte-identical when preserveThinking is true", () => {

@@ -14,7 +14,7 @@ Pi coding agent extension that registers a **llama-swap** provider and discovers
 - Watches `GET /api/events` on the instance behind the selected model and re-registers providers when a model's state changes, so a model that starts loading shows `[🟡 starting]` and a ready one `[🟢 running]` as soon as llama-swap reports it, without waiting for a response. One stream per session, whatever number of instances you configure: a provider you are not using is not watched, and its tags refresh when a catalog probe reaches it. A dropped stream retries with backoff (see [Live status tags](#live-status-tags))
 - Persists the last known catalog through pi's own models store, so a fresh or offline session shows the current model list instead of an empty one
 - Caches discovered capabilities (thinking, vision, context window, max tokens) in the config file so pi knows them between runs, even for models that are not currently running — see [Model capabilities cache](#model-capabilities-cache)
-- For reasoning models, drives the chat template via `chat_template_kwargs` (`enable_thinking` + `reasoning_effort`): off → thinking disabled, minimal/low → `low`, medium → `medium`, high → `xhigh`
+- For reasoning models, drives the chat template via `chat_template_kwargs` (`enable_thinking` + `reasoning_effort`). The effort tiers come from the model's chat template when `/props` names one: Qwen4 templates list `low`, `high`, `xhigh` and no `medium`, so pi's `medium` maps to `high` there. Templates that name no vocabulary keep the default mapping: off → thinking disabled, minimal/low → `low`, medium → `medium`, high → `xhigh`.
 - Uses OpenAI Chat Completions API (`openai-completions`) for streaming
 - Reads optional config from `<agent-dir>/pi-llama-swap.json` to override defaults — `<agent-dir>` is pi's agent directory, `~/.pi/agent` unless `PI_CODING_AGENT_DIR` sets another location
 
@@ -136,7 +136,7 @@ Multiple llama-swap servers — use the `instances` array. Each entry registers 
 | `maxTokensOverrides` | Per-model max output-token overrides (model id prefix → tokens). `maxTokens` is the output budget pi reads; the default is half the context window, which doubles as the budget for models nothing reports. Longest matching prefix wins; beats every discovered value. |
 | `preserveThinking` | Set `false` to stop replaying past assistant thinking into each request. Absent or `true` keeps today's behaviour. Only `false` sends the `preserve_thinking` / `preserve_reasoning` chat-template kwargs — see [Preserve thinking](#preserve-thinking). |
 | `preserveThinkingOverrides` | Per-model override of `preserveThinking` (model id → boolean). Wins over the instance-level value for the models it names. |
-| `modelCapabilities` | Auto-generated cache of discovered capabilities (model id → `{reasoning, imageInput, contextWindow, maxTokens, answerNow, engine, engineBuild}`). Written by the extension; safe to edit or delete. |
+| `modelCapabilities` | Auto-generated cache of discovered capabilities (model id → `{reasoning, reasoningEfforts, imageInput, contextWindow, maxTokens, answerNow, engine, engineBuild}`). Written by the extension; safe to edit or delete. |
 
 Load order: **defaults → `<agent-dir>/pi-llama-swap.json` → environment variables**.
 
@@ -146,7 +146,7 @@ Context size is auto-detected from llama-swap's `/v1/models` and `/running` endp
 
 ### Model capabilities cache
 
-Discovered per-model capabilities — reasoning (thinking) support, image input, context window, max output tokens, the answer-now capability, and the engine name and build string — are cached in the config file under `modelCapabilities` (per instance). The cache is:
+Discovered per-model capabilities — reasoning (thinking) support, the `reasoning_effort` tiers the chat template lists, image input, context window, max output tokens, the answer-now capability, and the engine name and build string — are cached in the config file under `modelCapabilities` (per instance). The cache is:
 
 - **Written** on every successful provider refresh: at startup (from the `/v1/models` entries, which cover models that are not loaded, plus `/props` for models already running) and after the first response of each model (once it is loaded and `/props` is readable).
 - **Used** at startup for models that are not currently running, so pi knows e.g. thinking support *before* the first request.
