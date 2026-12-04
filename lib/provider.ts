@@ -486,35 +486,81 @@ async function refreshInstance(
 
 /** In-flight refresh so concurrent callers share one unregister/register pass. */
 let inflightRefresh: Promise<RefreshResult> | undefined;
+/** Instance id the in-flight pass is limited to; undefined means it probes every configured instance. */
+let inflightScope: string | undefined;
 
 /**
- * Refreshes all configured llama-swap providers.
+ * True when the running pass already probes everything this call asks for, so
+ * the call can take that pass's result instead of starting one of its own.
+ * @param running - Instance id the running pass is limited to, undefined for all.
+ * @param wanted - Instance id this call is limited to, undefined for all.
+ * @returns Whether this call may join the running pass.
+ */
+function isInflightCovering(running: string | undefined, wanted: string | undefined): boolean {
+	if (running === undefined) {
+		return true;
+	}
+	return wanted !== undefined && running === wanted;
+}
+
+/**
+ * Refreshes llama-swap providers.
+ * Probes every configured instance, or one of them when `onlyInstanceId` names it.
  * On failure of one instance, others still refresh; the returned result
  * reports per-instance errors and the total model count.
  * Concurrent calls share a single in-flight refresh so interleaved
- * unregister/register sequences cannot race.
+ * unregister/register sequences cannot race. A call joins the pass already
+ * running only when that pass probes everything the call asks for. A pass
+ * limited to another instance is too narrow to answer it, so the call waits for
+ * that pass to settle and then runs its own.
  * @param pi - Pi extension API.
  * @param config - Effective connection settings (one or more instances).
  * @param options - `isInitial`: first load; may register empty providers on failure.
+ *   `onlyInstanceId`: probe this instance id only.
  * @returns Aggregate refresh outcome.
  */
 export function refreshProvider(
 	pi: ExtensionAPI,
 	config: LlamaSwapConfig,
-	options?: { isInitial?: boolean },
+	options?: { isInitial?: boolean; onlyInstanceId?: string },
 ): Promise<RefreshResult> {
-	inflightRefresh ??= doRefreshProvider(pi, config, options).finally(() => {
-		inflightRefresh = undefined;
-	});
-	return inflightRefresh;
+	const wanted = options?.onlyInstanceId;
+	if (!inflightRefresh) {
+		inflightScope = wanted;
+		inflightRefresh = doRefreshProvider(pi, config, options).finally(() => {
+			inflightRefresh = undefined;
+			inflightScope = undefined;
+		});
+		return inflightRefresh;
+	}
+	if (isInflightCovering(inflightScope, wanted)) {
+		return inflightRefresh;
+	}
+	// The running pass owns the register path and probes too little for this
+	// call. Let it finish, then start this one: its `.finally` has already
+	// cleared the in-flight slot by the time this continuation runs.
+	return inflightRefresh.catch(() => undefined).then(() => refreshProvider(pi, config, options));
 }
 
+/**
+ * Runs one refresh pass over the instances this call covers.
+ * @param pi - Pi extension API.
+ * @param config - Effective connection settings.
+ * @param options - Same options the caller passed to `refreshProvider`.
+ * @returns Aggregate refresh outcome for the covered instances.
+ */
 async function doRefreshProvider(
 	pi: ExtensionAPI,
 	config: LlamaSwapConfig,
-	options?: { isInitial?: boolean },
+	options?: { isInitial?: boolean; onlyInstanceId?: string },
 ): Promise<RefreshResult> {
-	const results = await Promise.all(config.instances.map((instance) => refreshInstance(pi, instance, options)));
+	const wanted = options?.onlyInstanceId;
+	const instances =
+		wanted === undefined ? config.instances : config.instances.filter((instance) => instance.id === wanted);
+	if (wanted !== undefined && instances.length === 0) {
+		return { baseUrl: "", modelCount: 0, error: `${wanted}: not a configured instance` };
+	}
+	const results = await Promise.all(instances.map((instance) => refreshInstance(pi, instance, options)));
 
 	const runningStates: Record<string, string> = {};
 	const errorsByInstance: Record<string, string> = {};

@@ -24,8 +24,8 @@ export interface StatusWatchManagerOptions {
 	startStatusWatcher: StatusWatcherStarter;
 	/** One line per lifecycle problem. The caller adds its own prefix. */
 	logger: (message: string) => void;
-	/** The watched stream reported a change that qualifies for a refresh. */
-	onTrigger: () => void;
+	/** The watched stream reported a change that qualifies for a refresh, with the instance that owns the stream. */
+	onTrigger: (instanceId: string) => void;
 	/** Drop a pending trigger. Runs whenever a watcher stops or switches away. */
 	onCancel: () => void;
 }
@@ -96,7 +96,7 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 				return;
 			}
 		}
-		onTrigger();
+		onTrigger(instanceId);
 	};
 
 	/**

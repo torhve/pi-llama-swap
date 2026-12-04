@@ -232,6 +232,92 @@ describe("after_provider_response", () => {
 		await emit(pi, "after_provider_response", { type: "after_provider_response" }, ctx);
 		expect(ui.notify).not.toHaveBeenCalled();
 	});
+
+	it("keeps a sibling's down record through a pass that never probed it", async () => {
+		loadConfigMock.mockResolvedValue({
+			instances: [createInstance({ id: "swap-a" }), createInstance({ id: "swap-b", port: 8081 })],
+		});
+		// Boot finds swap-b down. There is no UI yet, so the record forms silently.
+		refreshProviderMock.mockResolvedValue({
+			...OK_REFRESH,
+			error: "swap-b: boom",
+			errorsByInstance: { "swap-b": "boom" },
+		});
+		const pi = createMockPi();
+		await llamaSwapExtension(pi as unknown as ExtensionAPI);
+
+		// A settle pass for swap-a reports no failure at all. It never reached
+		// swap-b, so it says nothing about whether swap-b recovered.
+		refreshProviderMock.mockResolvedValue(OK_REFRESH);
+		const ui = createMockUi();
+		await emit(
+			pi,
+			"after_provider_response",
+			{ type: "after_provider_response" },
+			createMockCtx(ui, { provider: "swap-a", id: "model-1" }),
+		);
+		expect(refreshProviderMock).toHaveBeenLastCalledWith(pi, expect.anything(), { onlyInstanceId: "swap-a" });
+
+		// A later full pass finds swap-b down exactly as before. One outage must
+		// stay one warning: forgetting the record would repeat the warning per pass.
+		refreshProviderMock.mockResolvedValue({
+			...OK_REFRESH,
+			error: "swap-b: boom",
+			errorsByInstance: { "swap-b": "boom" },
+		});
+		const base = refreshProviderMock.mock.calls.length;
+		emit(
+			pi,
+			"model_select",
+			{ type: "model_select", model: { provider: "swap-a", id: "m2" }, previousModel: { provider: "other" } },
+			createMockCtx(ui),
+		);
+		await vi.waitFor(() => expect(refreshProviderMock.mock.calls.length).toBe(base + 1));
+
+		expect(ui.notify).not.toHaveBeenCalled();
+	});
+	it("announces a recovery for the probed instance only in a scoped pass", async () => {
+		loadConfigMock.mockResolvedValue({
+			instances: [createInstance({ id: "swap-a" }), createInstance({ id: "swap-b", port: 8081 })],
+		});
+		// Boot finds both instances down; the records form silently, no UI yet.
+		refreshProviderMock.mockResolvedValue({
+			...OK_REFRESH,
+			error: "swap-a: boom, swap-b: bang",
+			errorsByInstance: { "swap-a": "boom", "swap-b": "bang" },
+		});
+		const pi = createMockPi();
+		await llamaSwapExtension(pi as unknown as ExtensionAPI);
+
+		// A scoped pass for swap-a finds swap-a healthy. It never probed swap-b,
+		// so only swap-a may announce a recovery; swap-b keeps its record.
+		refreshProviderMock.mockResolvedValue(OK_REFRESH);
+		const ui = createMockUi();
+		await emit(
+			pi,
+			"after_provider_response",
+			{ type: "after_provider_response" },
+			createMockCtx(ui, { provider: "swap-a", id: "model-1" }),
+		);
+
+		expect(refreshProviderMock).toHaveBeenLastCalledWith(pi, expect.anything(), { onlyInstanceId: "swap-a" });
+		expect(ui.notify).toHaveBeenCalledTimes(1);
+		expect(ui.notify).toHaveBeenCalledWith("[llama-swap] swap-a is back up", "info");
+
+		// A later full pass finds swap-b healthy: now it announces too.
+		refreshProviderMock.mockResolvedValue(OK_REFRESH);
+		const base = refreshProviderMock.mock.calls.length;
+		emit(
+			pi,
+			"model_select",
+			{ type: "model_select", model: { provider: "swap-a", id: "m2" }, previousModel: { provider: "other" } },
+			createMockCtx(ui),
+		);
+		await vi.waitFor(() => expect(refreshProviderMock.mock.calls.length).toBe(base + 1));
+
+		expect(ui.notify).toHaveBeenCalledTimes(2);
+		expect(ui.notify).toHaveBeenCalledWith("[llama-swap] swap-b is back up", "info");
+	});
 });
 
 describe("model_select", () => {
@@ -587,5 +673,56 @@ describe("status stream wiring", () => {
 
 		expect(refreshProviderMock.mock.calls.length).toBe(base);
 		expect(watchers.every((w) => w.cleanup.mock.calls.length === 1)).toBe(true);
+	});
+
+	it("probes only the watched instance when the stream wakes the picker", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(watchers).toHaveLength(1));
+		const base = refreshProviderMock.mock.calls.length;
+
+		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
+		await settle();
+
+		expect(refreshProviderMock.mock.calls.length).toBe(base + 1);
+		expect(refreshProviderMock).toHaveBeenLastCalledWith(pi, expect.anything(), { onlyInstanceId: "swap-a" });
+	});
+
+	it("drops a pending refresh when the stream moves to another instance", async () => {
+		const { pi, watchers } = await bootWatchers();
+		await emit(pi, "session_start", { reason: "new" }, tuiCtx("swap-a"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual(["swap-a"]));
+		const base = refreshProviderMock.mock.calls.length;
+
+		// A report on swap-a opens the window. Switching the model before it closes
+		// must drop that refresh: the pending instance id belongs to a stream that
+		// is gone, so letting the window fire would probe an instance we stopped
+		// watching while the one we now watch stays stale.
+		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
+		emit(pi, "model_select", selectModel("swap-b", "swap-a"), tuiCtx("swap-b"));
+		await vi.waitFor(() => expect(liveIds(watchers)).toEqual(["swap-b"]));
+		await settle();
+
+		// Only the pre-warm pass ran, and nothing carried the swap-a scope.
+		expect(refreshProviderMock.mock.calls.length).toBe(base + 1);
+		const scopedToSwapA = refreshProviderMock.mock.calls.filter(
+			(call) => (call[2] as { onlyInstanceId?: string } | undefined)?.onlyInstanceId === "swap-a",
+		);
+		expect(scopedToSwapA).toEqual([]);
+
+		// The stream now live is the one a report refreshes.
+		watchers[1].onStateChanged([{ id: "model-1", state: "ready" }], false);
+		await settle();
+
+		expect(refreshProviderMock.mock.calls.length).toBe(base + 2);
+		expect(refreshProviderMock).toHaveBeenLastCalledWith(pi, expect.anything(), { onlyInstanceId: "swap-b" });
+	});
+
+	it("scopes the settle refresh to the provider behind the response", async () => {
+		const { pi } = await bootWatchers();
+
+		await emit(pi, "after_provider_response", { type: "after_provider_response" }, tuiCtx("swap-b"));
+
+		expect(refreshProviderMock).toHaveBeenLastCalledWith(pi, expect.anything(), { onlyInstanceId: "swap-b" });
 	});
 });

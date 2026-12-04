@@ -376,6 +376,15 @@ describe("status watch change filter", () => {
 		expect(onTrigger).toHaveBeenCalledTimes(1);
 	});
 
+	it("names the instance that owns the stream in the trigger", async () => {
+		const { watchers, onTrigger } = await watching(["model-1"]);
+
+		watchers[0].onStateChanged([{ id: "model-1", state: "starting" }], false);
+
+		// The caller scopes its refresh to the instance this stream belongs to.
+		expect(onTrigger).toHaveBeenCalledWith("swap-a");
+	});
+
 	it("triggers on a full snapshot even when it names no published model", async () => {
 		const { watchers, onTrigger } = await watching(["model-1"]);
 

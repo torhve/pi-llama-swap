@@ -17,6 +17,16 @@ is staging for the next release. See `AGENTS.md` for the rules.
   switch to that provider or when a catalog refresh runs — opening `/model`, `/models`,
   `pi update --models`, or `/llama-swap-refresh`.
 
+- Probe only the instance behind a status report or behind a model's first response, instead of
+  every configured instance. A two-instance config sent a `/v1/models` probe, a `/running` probe
+  and one `/props` per running model to both instances on each of those passes; it now sends them
+  to one. Opening `/model` still probes every instance, because that goes through pi's catalog
+  refresh and not through this path. Trade-off: a provider you are not switching to is left alone
+  on those passes, so its `[⛔ down]` and `[🟢 running]` tags refresh when you switch to it, open
+  the picker, or run `/llama-swap-refresh` — the same list the single status stream already
+  follows. A provider recorded as down also keeps that record across a pass that did not probe it,
+  so one outage warns once instead of once per pass.
+
 ## 0.4.0 — 2026-11-26
 
 - The catalog refresh hook now honours `context.allowNetwork`. Pi passes `allowNetwork: false`
@@ -29,15 +39,15 @@ is staging for the next release. See `AGENTS.md` for the rules.
   models store (tag-free, with `checkedAt`), so a fresh or offline session shows the current model
   list instead of an empty picker. Persisting is best-effort: a store failure is logged and the
   live refresh is kept.
-- Watch `GET /api/events` on each instance for model state changes. When a model starts loading or
-  stops, the providers re-register a beat later, so the picker tags it `[🟡 starting]` / `[🟢
-  running]` as soon as llama-swap reports it, without waiting for the next response. Only the
-  models whose state changed are reported, and a change in a model this instance never published
-  starts no refresh. Reports from all instances share one 300 ms window, so one burst re-registers
-  once. On connect and on every reconnect the watcher fires one reconciliation refresh. The stream
-  is never fatal to a refresh. It reports the same status for every backend — basalt, llamacpp,
-  strata — because llama-swap serves it, not the engines; loading progress still only appears when
-  the upstream health-check reports it.
+- Watch `GET /api/events` for model state changes on the instance behind the model you selected.
+  When a model starts loading or stops, the providers re-register a beat later, so the picker tags
+  it `[🟡 starting]` / `[🟢 running]` as soon as llama-swap reports it, without waiting for the
+  next response. Only the models whose state changed are reported, and a change in a model that
+  instance never published starts no refresh. Reports share one 300 ms window, so one burst
+  re-registers once. On connect and on every reconnect the watcher fires one reconciliation
+  refresh. The stream is never fatal to a refresh. It reports the same status for every backend —
+  basalt, llamacpp, strata — because llama-swap serves it, not the engines; loading progress still
+  only appears when the upstream health-check reports it.
 - Management probes (`/running`, `/props`, `/upstream`, `/api/events`) now use the mount the API
   base path sits under. Set `basePath` to `/llama/v1` and they reach `/llama/running` instead of
   `/running`, so an instance behind a proxy prefix works as well as the OpenAI API already did.

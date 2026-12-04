@@ -23,7 +23,7 @@ import {
 	type RefreshModelsContext,
 	registerLlamaSwapProvider,
 } from "../lib/provider.js";
-import type { LlamaSwapInstance } from "../lib/types.js";
+import type { LlamaSwapInstance, OpenAIModelEntry } from "../lib/types.js";
 import { createEntry, createInstance, createMockPi, jsonResponse, type MockPi, mockFetch } from "./mocks.js";
 
 afterEach(() => {
@@ -1169,5 +1169,137 @@ describe("publishedModelIds", () => {
 
 		expect([...provider.publishedModelIds("instance-a")]).toEqual(["model-1", "model-2"]);
 		expect([...provider.publishedModelIds("never-probed")]).toEqual([]);
+	});
+});
+
+describe("refreshProvider scoped to one instance", () => {
+	/** Two instances that differ by port, so a probed URL names the instance. */
+	const twoInstances = () => ({
+		instances: [createInstance({ id: "swap-a", port: 8080 }), createInstance({ id: "swap-b", port: 9000 })],
+	});
+
+	/** Port per fetchModels call, in call order: one port per probed instance. */
+	const probedPorts = (calls: unknown[][]) =>
+		calls.map((call) => String(call[0]).match(/:(\d+)\//)?.[1] ?? String(call[0]));
+
+	it("probes only the named instance", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+
+		const result = await provider.refreshProvider(pi as unknown as ExtensionAPI, twoInstances(), {
+			onlyInstanceId: "swap-a",
+		});
+
+		expect(probedPorts(client.fetchModels.mock.calls)).toEqual(["8080"]);
+		expect(result.modelCount).toBe(1);
+		// The other provider keeps the registration it already has untouched.
+		expect(pi.registerProvider.mock.calls.map((call) => call[0])).toEqual(["swap-a"]);
+		expect(pi.unregisterProvider.mock.calls.map((call) => call[0])).toEqual([]);
+	});
+
+	it("reports only the probed instance, so a sibling failure stays out of the result", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockImplementation(async (baseUrl: string) => {
+			if (String(baseUrl).includes(":9000")) {
+				throw new Error("sibling is down");
+			}
+			return [createEntry({ id: "model-1" })];
+		});
+		stubEmptyRunning();
+		const pi = createMockPi();
+
+		const result = await provider.refreshProvider(pi as unknown as ExtensionAPI, twoInstances(), {
+			onlyInstanceId: "swap-a",
+		});
+
+		expect(result.error).toBeUndefined();
+		expect(result.errorsByInstance).toBeUndefined();
+		expect(result.runningStates).toEqual({});
+	});
+
+	it("probes nothing and reports an error for an id the config does not name", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+
+		const result = await provider.refreshProvider(pi as unknown as ExtensionAPI, twoInstances(), {
+			onlyInstanceId: "swap-c",
+		});
+
+		expect(client.fetchModels).not.toHaveBeenCalled();
+		expect(pi.registerProvider).not.toHaveBeenCalled();
+		expect(result.modelCount).toBe(0);
+		expect(result.error).toMatch(/swap-c: not a configured instance/);
+	});
+
+	it("a scoped call joins a full pass already running", async () => {
+		const { provider, client } = await loadFresh();
+		let release: (entries: OpenAIModelEntry[]) => void = () => {};
+		const gate = new Promise<OpenAIModelEntry[]>((res) => (release = res));
+		client.fetchModels.mockImplementation(() => gate);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		const config = twoInstances();
+
+		const full = provider.refreshProvider(pi as unknown as ExtensionAPI, config);
+		const scoped = provider.refreshProvider(pi as unknown as ExtensionAPI, config, {
+			onlyInstanceId: "swap-a",
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// The full pass already probes swap-a, so the scoped call waits on it
+		// instead of starting a second unregister/register pass.
+		expect(client.fetchModels).toHaveBeenCalledTimes(2);
+		release([createEntry({ id: "model-1" })]);
+
+		const [fullResult, scopedResult] = await Promise.all([full, scoped]);
+		expect(scopedResult).toBe(fullResult);
+	});
+
+	it("a full call does not take an in-flight pass limited to another instance", async () => {
+		const { provider, client } = await loadFresh();
+		let release: (entries: OpenAIModelEntry[]) => void = () => {};
+		const gate = new Promise<OpenAIModelEntry[]>((res) => (release = res));
+		client.fetchModels.mockImplementation(() => gate);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		const config = twoInstances();
+
+		const scoped = provider.refreshProvider(pi as unknown as ExtensionAPI, config, {
+			onlyInstanceId: "swap-a",
+		});
+		const full = provider.refreshProvider(pi as unknown as ExtensionAPI, config);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		// A pass over swap-a cannot answer a request for both providers.
+		expect(probedPorts(client.fetchModels.mock.calls)).toEqual(["8080"]);
+		release([createEntry({ id: "model-1" })]);
+		await Promise.all([scoped, full]);
+
+		// The full pass ran after it, over both instances.
+		expect(probedPorts(client.fetchModels.mock.calls)).toEqual(["8080", "8080", "9000"]);
+	});
+
+	it("two calls for the same instance share one pass", async () => {
+		const { provider, client } = await loadFresh();
+		let release: (entries: OpenAIModelEntry[]) => void = () => {};
+		const gate = new Promise<OpenAIModelEntry[]>((res) => (release = res));
+		client.fetchModels.mockImplementation(() => gate);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		const config = twoInstances();
+		const options = { onlyInstanceId: "swap-a" };
+
+		const first = provider.refreshProvider(pi as unknown as ExtensionAPI, config, options);
+		const second = provider.refreshProvider(pi as unknown as ExtensionAPI, config, options);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		release([createEntry({ id: "model-1" })]);
+		const [a, b] = await Promise.all([first, second]);
+
+		expect(probedPorts(client.fetchModels.mock.calls)).toEqual(["8080"]);
+		expect(a).toBe(b);
 	});
 });

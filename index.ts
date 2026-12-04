@@ -50,17 +50,23 @@ function instanceIdOfProvider(provider: string | undefined): string | null {
 }
 
 /**
- * Compares per-instance errors against the last observed set and dedupes
- * user notifications: a new/changed error warns once, repeated identical
- * errors stay silent, and an instance that recovers gets one info notice.
+ * Compares per-instance errors against the last observed set and dedupes user
+ * notifications: a new/changed error warns once, repeated identical errors stay
+ * silent, and an instance that recovered gets one info notice.
+ * A refresh limited to one instance says nothing about the others, so
+ * `probedIds` decides which records this pass may clear. An instance it did not
+ * probe keeps its recorded error: a later pass that still finds it down then
+ * stays silent instead of warning about the same outage a second time.
  * @param ui - UI context to notify, or undefined to only update state.
  * @param refresh - Aggregate refresh result (errorsByInstance).
- * @param knownIds - Instance ids still in the config (recovery candidates).
+ * @param probedIds - Instance ids this pass actually probed.
+ * @param knownIds - Instance ids still in the config; an id outside it is forgotten.
  * @param last - Last observed per-instance errors (replaced in place).
  */
 function applyRefreshErrors(
 	ui: Pick<ExtensionUIContext, "notify"> | undefined,
 	refresh: RefreshResult,
+	probedIds: Set<string>,
 	knownIds: Set<string>,
 	last: Map<string, string>,
 ): void {
@@ -72,11 +78,13 @@ function applyRefreshErrors(
 		}
 	}
 	for (const id of [...last.keys()]) {
-		if (errors[id] === undefined) {
-			if (knownIds.has(id)) {
-				ui?.notify(`[llama-swap] ${id} is back up`, "info");
-			}
-			last.delete(id);
+		if (errors[id] !== undefined || !probedIds.has(id)) {
+			// Still down, or a provider this pass left alone: keep the record.
+			continue;
+		}
+		last.delete(id);
+		if (knownIds.has(id)) {
+			ui?.notify(`[llama-swap] ${id} is back up`, "info");
 		}
 	}
 }
@@ -107,14 +115,28 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 	// trigger one at all.
 	const STATUS_DEBOUNCE_MS = 300;
 
-	const runStatusRefresh = () => {
+	/** Instance the pending status refresh belongs to; the stream that scheduled it sets this. */
+	let pendingStatusInstanceId: string | undefined;
+
+	/**
+	 * Re-probes one instance after that instance's status stream reported a change.
+	 * Scoped to the reporting instance: a provider this session does not use keeps
+	 * the tags from its last catalog probe — opening the picker, a provider switch,
+	 * or `/llama-swap-refresh`.
+	 * @param instanceId - Instance whose stream reported the change.
+	 */
+	const runStatusRefresh = (instanceId: string) => {
 		void (async () => {
 			const refreshConfig = await loadConfigSafe(undefined);
 			if (!refreshConfig) return;
-			const refresh = await refreshProvider(pi, refreshConfig);
+			const refresh = await refreshProvider(pi, refreshConfig, { onlyInstanceId: instanceId });
+			// Only the probed instance counts as a recovery candidate in this pass. An
+			// instance it skipped keeps its recorded error, so a later pass that still
+			// finds that one down does not warn about the same outage twice.
 			applyRefreshErrors(
 				undefined,
 				refresh,
+				new Set([instanceId]),
 				new Set(refreshConfig.instances.map((i) => i.id)),
 				lastErrorByInstance,
 			);
@@ -126,7 +148,13 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 	};
 
 	// One refresh per burst: a stream that reports twice inside the window refreshes once.
-	const statusRefreshes = createBatcher(STATUS_DEBOUNCE_MS, runStatusRefresh);
+	// Only one watcher runs at a time, so the pending id cannot mix two instances, and a
+	// stream switch or stop cancels the pending window along with that id.
+	const statusRefreshes = createBatcher(STATUS_DEBOUNCE_MS, () => {
+		if (pendingStatusInstanceId !== undefined) {
+			runStatusRefresh(pendingStatusInstanceId);
+		}
+	});
 
 	// One status stream, pointed at the instance that owns the selected model.
 	// The manager stops the previous watcher before it looks the next instance
@@ -135,8 +163,14 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 		loadConfig: () => loadConfigSafe(undefined),
 		startStatusWatcher,
 		logger: (message) => console.warn(`[llama-swap] ${message}`),
-		onTrigger: () => statusRefreshes.schedule(),
-		onCancel: () => statusRefreshes.cancel(),
+		onTrigger: (instanceId) => {
+			pendingStatusInstanceId = instanceId;
+			statusRefreshes.schedule();
+		},
+		onCancel: () => {
+			pendingStatusInstanceId = undefined;
+			statusRefreshes.cancel();
+		},
 	});
 
 	// Watching is interactive-only: in print/json/list-models modes the process
@@ -171,8 +205,17 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 			return;
 		}
 
-		const refresh = await refreshProvider(pi, config);
-		applyRefreshErrors(ctx.ui, refresh, new Set(config.instances.map((i) => i.id)), lastErrorByInstance);
+		// Scoped to the instance behind the response. This pass exists to settle this
+		// model's tag, and it repeats until the tag is stable, so probing providers
+		// this session is not using here would pay for them on every response.
+		const refresh = await refreshProvider(pi, config, { onlyInstanceId: instance.id });
+		applyRefreshErrors(
+			ctx.ui,
+			refresh,
+			new Set([instance.id]),
+			new Set(config.instances.map((i) => i.id)),
+			lastErrorByInstance,
+		);
 		// Settle by own instance only: a sibling instance's failure must not
 		// keep re-probing. Fallback to the aggregate error for results that
 		// carry no per-instance data.
@@ -220,7 +263,10 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 				return;
 			}
 			const refresh = await refreshProvider(pi, config);
-			applyRefreshErrors(ctx.ui, refresh, new Set(config.instances.map((i) => i.id)), lastErrorByInstance);
+			// A full pass: every configured instance was probed, so this result may
+			// declare any of them recovered.
+			const allIds = new Set(config.instances.map((i) => i.id));
+			applyRefreshErrors(ctx.ui, refresh, allIds, allIds, lastErrorByInstance);
 		})().catch((err) => {
 			console.warn(
 				`[llama-swap] model_select refresh failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -238,7 +284,9 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 				}
 				const refresh = await refreshProvider(pi, config);
 				// Manual command: the status line below is the reply, so only update state.
-				applyRefreshErrors(undefined, refresh, new Set(config.instances.map((i) => i.id)), lastErrorByInstance);
+				// A full pass: every configured instance was probed.
+				const allIds = new Set(config.instances.map((i) => i.id));
+				applyRefreshErrors(undefined, refresh, allIds, allIds, lastErrorByInstance);
 				ctx.ui.notify(
 					refresh.error
 						? `[llama-swap] refresh finished with errors: ${refresh.error}`
