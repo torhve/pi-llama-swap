@@ -6,7 +6,13 @@ package root and prints the version sections newer than the version it last reco
 form `## X.Y.Z — YYYY-MM-DD` and put the newest section first. `## Unreleased` is not an entry: it
 is staging for the next release. See `AGENTS.md` for the rules.
 
-## Unreleased
+## 0.5.0 — 2026-12-04
+
+- Save `pi-llama-swap.json` atomically: a save writes a temporary file beside
+  the config, flushes it to disk, and renames it over the target. A crash
+  mid-save, or a second pi process saving at the same moment, can no longer
+  leave a truncated or mixed config file behind; pi always reads either the
+  old file or the new one in full.
 
 - Watch the `/api/events` status stream of one instance instead of every configured one: the
   instance behind the model you selected. A multi-instance config pays a single connection, and a

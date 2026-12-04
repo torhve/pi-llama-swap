@@ -1,15 +1,29 @@
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { readFileMock, writeFileMock, getAgentDirMock } = vi.hoisted(() => ({
-	readFileMock: vi.fn(),
-	writeFileMock: vi.fn(),
-	getAgentDirMock: vi.fn(() => "/fake/home/.pi/agent"),
-}));
+const { readFileMock, openMock, renameMock, statMock, unlinkMock, fileHandle, getAgentDirMock } = vi.hoisted(() => {
+	const handle = {
+		writeFile: vi.fn(),
+		sync: vi.fn(),
+		close: vi.fn(),
+	};
+	return {
+		readFileMock: vi.fn(),
+		openMock: vi.fn(),
+		renameMock: vi.fn(),
+		statMock: vi.fn(),
+		unlinkMock: vi.fn(),
+		fileHandle: handle,
+		getAgentDirMock: vi.fn(() => "/fake/home/.pi/agent"),
+	};
+});
 
 vi.mock("node:fs/promises", () => ({
 	readFile: readFileMock,
-	writeFile: writeFileMock,
+	open: openMock,
+	rename: renameMock,
+	stat: statMock,
+	unlink: unlinkMock,
 }));
 
 vi.mock("@earendil-works/pi-coding-agent", () => ({
@@ -38,10 +52,15 @@ function enoent(): NodeJS.ErrnoException {
 	return err;
 }
 
-/** Reads the JSON that the most recent writeFile call was given. */
+/** Reads the JSON that the most recent save wrote through the temp file. */
 function lastWritten(): Record<string, unknown> {
-	const call = writeFileMock.mock.calls[writeFileMock.mock.calls.length - 1];
-	return JSON.parse(call[1] as string);
+	const calls = fileHandle.writeFile.mock.calls;
+	return JSON.parse(calls[calls.length - 1][0] as string);
+}
+
+/** The temp file path the most recent save opened. */
+function lastTempPath(): string {
+	return openMock.mock.calls[openMock.mock.calls.length - 1][0] as string;
 }
 
 function baseConfig(): LlamaSwapConfig {
@@ -56,6 +75,13 @@ function baseConfig(): LlamaSwapConfig {
 beforeEach(() => {
 	vi.clearAllMocks();
 	getAgentDirMock.mockReturnValue(FAKE_AGENT_DIR);
+	statMock.mockRejectedValue(enoent());
+	openMock.mockResolvedValue(fileHandle);
+	renameMock.mockResolvedValue(undefined);
+	unlinkMock.mockResolvedValue(undefined);
+	fileHandle.writeFile.mockResolvedValue(undefined);
+	fileHandle.sync.mockResolvedValue(undefined);
+	fileHandle.close.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -372,12 +398,13 @@ describe("saveContextOverride", () => {
 		readFileMock.mockResolvedValue(
 			JSON.stringify({ instances: [{ id: "llama-swap", origin: "http://127.0.0.1", port: 8080 }] }),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveContextOverride("llama-swap", "model-a", 8192);
 
-		expect(writeFileMock).toHaveBeenCalledTimes(1);
-		expect(writeFileMock.mock.calls[0][0]).toBe(CONFIG_PATH);
+		expect(openMock).toHaveBeenCalledTimes(1);
+		expect(lastTempPath().startsWith(`${CONFIG_PATH}.`)).toBe(true);
+		expect(renameMock).toHaveBeenCalledTimes(1);
+		expect(renameMock.mock.calls[0]).toEqual([lastTempPath(), CONFIG_PATH]);
 		expect(lastWritten().instances).toEqual([
 			expect.objectContaining({ id: "llama-swap", contextOverrides: { "model-a": 8192 } }),
 		]);
@@ -389,7 +416,6 @@ describe("saveContextOverride", () => {
 				instances: [{ id: "llama-swap", contextOverrides: { "model-a": 8192, "model-b": 4096 } }],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveContextOverride("llama-swap", "model-a", undefined);
 
@@ -398,7 +424,6 @@ describe("saveContextOverride", () => {
 
 	it("appends a new instance entry when the id is not present", async () => {
 		readFileMock.mockResolvedValue(JSON.stringify({ instances: [{ id: "other" }] }));
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveContextOverride("llama-swap", "model-a", 8192);
 
@@ -410,7 +435,6 @@ describe("saveContextOverride", () => {
 
 	it("writes the legacy top-level shape when there is no instances array", async () => {
 		readFileMock.mockResolvedValue(JSON.stringify({ origin: "http://127.0.0.1", port: 8080 }));
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveContextOverride("llama-swap", "model-a", 8192);
 
@@ -420,7 +444,6 @@ describe("saveContextOverride", () => {
 
 	it("starts from an empty object when the file is missing", async () => {
 		readFileMock.mockRejectedValue(enoent());
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveContextOverride("llama-swap", "model-a", 8192);
 
@@ -435,7 +458,6 @@ describe("saveModelCapabilities", () => {
 				instances: [{ id: "llama-swap", modelCapabilities: { "model-a": { reasoning: true } } }],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", {
 			"model-a": { contextWindow: 4096 },
@@ -460,7 +482,6 @@ describe("saveModelCapabilities", () => {
 				],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", {
 			"model-a": { imageInput: false, reasoning: false, contextWindow: 8192 },
@@ -486,7 +507,6 @@ describe("saveModelCapabilities", () => {
 				],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { contextWindow: 8192 } });
 
@@ -508,7 +528,6 @@ describe("saveModelCapabilities", () => {
 				],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { contextWindow: 8192 } });
 
@@ -532,7 +551,6 @@ describe("saveModelCapabilities", () => {
 				],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { engine: "strata", engineBuild: "strata 0.2.0" } });
 
@@ -554,7 +572,6 @@ describe("saveModelCapabilities", () => {
 				],
 			}),
 		);
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { engine: "basalt" } });
 
@@ -565,7 +582,6 @@ describe("saveModelCapabilities", () => {
 
 	it("writes a discovered false when nothing cached it as true", async () => {
 		readFileMock.mockResolvedValue(JSON.stringify({ instances: [{ id: "llama-swap" }] }));
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { imageInput: false } });
 
@@ -576,16 +592,15 @@ describe("saveModelCapabilities", () => {
 
 	it("does not write when caps is empty", async () => {
 		readFileMock.mockResolvedValue(JSON.stringify({ instances: [] }));
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", {});
 
-		expect(writeFileMock).not.toHaveBeenCalled();
+		expect(openMock).not.toHaveBeenCalled();
+		expect(renameMock).not.toHaveBeenCalled();
 	});
 
 	it("appends a new instance entry when the id is not present", async () => {
 		readFileMock.mockResolvedValue(JSON.stringify({ instances: [{ id: "other" }] }));
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { reasoning: true } });
 
@@ -596,10 +611,76 @@ describe("saveModelCapabilities", () => {
 
 	it("writes the legacy top-level shape when there is no instances array", async () => {
 		readFileMock.mockResolvedValue(JSON.stringify({ origin: "http://127.0.0.1" }));
-		writeFileMock.mockResolvedValue(undefined);
 
 		await saveModelCapabilities("llama-swap", { "model-a": { reasoning: true } });
 
 		expect(lastWritten().modelCapabilities).toEqual({ "model-a": { reasoning: true } });
+	});
+});
+
+describe("atomic save", () => {
+	it("writes a temp file beside the config and renames it over the target", async () => {
+		readFileMock.mockResolvedValue(JSON.stringify({ instances: [] }));
+
+		await saveContextOverride("llama-swap", "model-a", 8192);
+
+		expect(openMock).toHaveBeenCalledTimes(1);
+		expect(lastTempPath().startsWith(`${CONFIG_PATH}.`)).toBe(true);
+		expect(renameMock).toHaveBeenCalledWith(lastTempPath(), CONFIG_PATH);
+	});
+
+	it("flushes and closes the temp file before renaming", async () => {
+		readFileMock.mockResolvedValue(JSON.stringify({}));
+		const order: string[] = [];
+		fileHandle.sync.mockImplementation(async () => {
+			order.push("sync");
+		});
+		fileHandle.close.mockImplementation(async () => {
+			order.push("close");
+		});
+		renameMock.mockImplementation(async () => {
+			order.push("rename");
+		});
+
+		await saveContextOverride("llama-swap", "model-a", 8192);
+
+		expect(order).toEqual(["sync", "close", "rename"]);
+	});
+
+	it("keeps the mode of an existing config file", async () => {
+		readFileMock.mockResolvedValue(JSON.stringify({}));
+		statMock.mockResolvedValue({ mode: 0o100644 });
+
+		await saveContextOverride("llama-swap", "model-a", 8192);
+
+		expect(openMock.mock.calls[0][2]).toBe(0o644);
+	});
+
+	it("creates a missing config file with mode 0600", async () => {
+		readFileMock.mockRejectedValue(enoent());
+
+		await saveContextOverride("llama-swap", "model-a", 8192);
+
+		expect(openMock.mock.calls[0][2]).toBe(0o600);
+	});
+
+	it("removes the temp file and keeps the old config when the write fails", async () => {
+		readFileMock.mockResolvedValue(JSON.stringify({ instances: [] }));
+		fileHandle.writeFile.mockRejectedValue(new Error("disk full"));
+
+		await expect(saveContextOverride("llama-swap", "model-a", 8192)).rejects.toThrow("disk full");
+
+		expect(renameMock).not.toHaveBeenCalled();
+		expect(fileHandle.close).toHaveBeenCalled();
+		expect(unlinkMock).toHaveBeenCalledWith(lastTempPath());
+	});
+
+	it("removes the temp file when the rename fails", async () => {
+		readFileMock.mockResolvedValue(JSON.stringify({}));
+		renameMock.mockRejectedValue(new Error("rename failed"));
+
+		await expect(saveContextOverride("llama-swap", "model-a", 8192)).rejects.toThrow("rename failed");
+
+		expect(unlinkMock).toHaveBeenCalledWith(lastTempPath());
 	});
 });

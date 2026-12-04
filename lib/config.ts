@@ -7,7 +7,8 @@
  *     `name` plus the connection fields above.
  */
 
-import { readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { type FileHandle, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -74,6 +75,38 @@ function withConfigFileLock<T>(fn: () => Promise<T>): Promise<T> {
 		() => undefined,
 	);
 	return run;
+}
+
+/**
+ * Saves the config file through a temporary file beside the target: write,
+ * flush to disk, then rename over the target. A crash mid-save or a second
+ * process writing at the same moment can no longer leave a truncated file
+ * behind; a reader sees either the old file or the new one in full.
+ * @param path - Absolute path to the config file.
+ * @param contents - Serialized JSON to write.
+ */
+async function writeConfigAtomically(path: string, contents: string): Promise<void> {
+	let mode = 0o600;
+	try {
+		mode = (await stat(path)).mode & 0o777;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+	}
+
+	const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	let handle: FileHandle | undefined;
+	try {
+		handle = await open(temporaryPath, "wx", mode);
+		await handle.writeFile(contents, "utf8");
+		await handle.sync();
+		await handle.close();
+		handle = undefined;
+		await rename(temporaryPath, path);
+	} catch (err) {
+		if (handle !== undefined) await handle.close().catch(() => undefined);
+		await unlink(temporaryPath).catch(() => undefined);
+		throw err;
+	}
 }
 
 /**
@@ -374,7 +407,7 @@ async function saveContextOverrideLocked(
 		current.contextOverrides = overrides;
 	}
 
-	await writeFile(path, JSON.stringify(current, null, 2), "utf8");
+	await writeConfigAtomically(path, JSON.stringify(current, null, 2));
 }
 
 /**
@@ -469,5 +502,5 @@ async function saveModelCapabilitiesLocked(instanceId: string, caps: Record<stri
 		mergeInto(current);
 	}
 
-	await writeFile(path, JSON.stringify(current, null, 2), "utf8");
+	await writeConfigAtomically(path, JSON.stringify(current, null, 2));
 }
