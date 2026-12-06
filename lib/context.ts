@@ -162,6 +162,70 @@ export function detectReasoningEfforts(template: string | undefined): string[] |
 	const tiers = EFFORT_TIER_NAMES.filter((name) => new RegExp(`["']${name}["']`).test(template));
 	return tiers.length > 0 ? tiers : undefined;
 }
+
+/** Off-words the engine always serves through its own switch, never as template levels. */
+const CARD_OFF_EFFORTS = new Set(["none", "minimal"]);
+
+/**
+ * Returns the `reasoning_effort` levels an engine's model card publishes, or undefined.
+ * Radiance probes its template at startup and writes the accepted levels into the
+ * card's `capabilities.reasoning_efforts` (a JSON object or a JSON string). Its
+ * `/props` hides the template text behind a local-operator gate, so the card is
+ * `/props` hides the template text behind a local-operator gate, so the card is
+ * the only reachable source. `none` and `minimal` are always served through the
+ * engine's own off switch and never as template levels — the engine answers an
+ * effort kwarg that sends them with a 400 `unsupported_value` — so they are
+ * dropped; pi's off level goes through `enable_thinking`, not the effort kwarg.
+ * @param card - Parsed body of GET /v1/models/<id>.
+ */
+export function extractReasoningEffortsFromCard(card: unknown): string[] | undefined {
+	if (!card || typeof card !== "object" || Array.isArray(card)) {
+		return undefined;
+	}
+	let caps: unknown = (card as { capabilities?: unknown }).capabilities;
+	if (typeof caps === "string") {
+		try {
+			caps = JSON.parse(caps);
+		} catch {
+			return undefined;
+		}
+	}
+	if (!caps || typeof caps !== "object" || Array.isArray(caps)) {
+		return undefined;
+	}
+	const efforts = (caps as { reasoning_efforts?: unknown }).reasoning_efforts;
+	if (!Array.isArray(efforts) || !efforts.every((v) => typeof v === "string" && v !== "")) {
+		return undefined;
+	}
+	const levels = efforts.filter((v) => !CARD_OFF_EFFORTS.has(v));
+	return levels.length > 0 ? levels : undefined;
+}
+
+/**
+ * Fetches one model card and reads its published effort levels.
+ * @param url - Absolute `/upstream/<id>/v1/models/<id>` URL.
+ * @param headers - Request headers.
+ * @param signal - Optional caller abort signal.
+ * @returns The level list, or undefined when the card gives no answer.
+ */
+async function probeCardReasoningEfforts(
+	url: string,
+	headers: Record<string, string>,
+	signal?: AbortSignal,
+): Promise<string[] | undefined> {
+	const { signal: requestSignal, cleanup } = withAbortTimeout(signal, REQUEST_TIMEOUT_MS);
+	try {
+		const response = await fetch(url, { method: "GET", headers, signal: requestSignal });
+		if (!response.ok) {
+			return undefined;
+		}
+		return extractReasoningEffortsFromCard(await response.json());
+	} catch {
+		return undefined;
+	} finally {
+		cleanup();
+	}
+}
 /**
  * Returns whether the engine accepts `POST /v1/answer_now` to end a running
  * reply's thinking. Basalt advertises it as `basalt.capabilities` in /props.
@@ -424,7 +488,10 @@ interface RunningModelInfo {
 	/** n_ctx in tokens (upstream /props, else `-c`/`--ctx-size` in cmd). */
 	ctx?: number;
 	/** Parsed /props for capability detection (vision, reasoning). */
+	/** Parsed /props for capability detection (vision, reasoning). */
 	props?: LlamaServerProps;
+	/** Effort levels from the engine's model card, when /props gave no template vocabulary. */
+	cardEfforts?: string[];
 	/** llama-swap process state ("ready", "starting", "stopping", ...). */
 	state?: string;
 }
@@ -443,7 +510,10 @@ interface RunningModelInfo {
  * rather than loading a model that exited mid-pass. The `/upstream/…` probe follows only a 404
  * from that probe — the one answer that proves an engine rejected the name — and only for a model
  * `/running` reported ready, because `/upstream` honours no `autoload=false`. Only already-running
- * models are queried, so no model swap is started that could block Pi startup.
+ * models are queried, so no model swap is started that could block Pi startup. A ready model
+ * whose /props answered but named no template vocabulary is also asked for its model card
+ * (`/upstream/<id>/v1/models/<id>`), because some engines publish their probed effort levels
+ * only there; the same ready-and-answered gate applies, since the card route can start a load.
  * @param managementBase - llama-swap management base URL (mounted path, no `/v1`).
  * @param apiKey - Optional Bearer token.
  * @param signal - Optional caller abort signal; an abort leaves the map partial or empty.
@@ -514,13 +584,22 @@ async function loadRunningModelInfo(
 				const upstreamPropsUrl = `${managementBase}/upstream/${encodeURIComponent(proc.model)}/props`;
 				props = (await probeProps(upstreamPropsUrl, headers, signal)).props;
 			}
+			// Engines that hide their template behind a gate (radiance) still publish the
+			// probed effort levels on their model card. The probe keeps the /upstream rule:
+			// only a ready model whose /props already answered, because /upstream honours
+			// no autoload=false and the route can start a load.
+			let cardEfforts: string[] | undefined;
+			if (proc.state === "ready" && props && detectReasoningEfforts(props.chat_template) === undefined) {
+				const cardUrl = `${managementBase}/upstream/${encodeURIComponent(proc.model)}/v1/models/${encodeURIComponent(proc.model)}`;
+				cardEfforts = await probeCardReasoningEfforts(cardUrl, headers, signal);
+			}
 
 			let ctx: number | undefined = toPositiveInt(props?.default_generation_settings?.n_ctx);
 			if (!ctx && proc.cmd) {
 				ctx = parseContextFromCmd(proc.cmd);
 			}
 
-			result.set(proc.model, { ctx, props, state: proc.state });
+			result.set(proc.model, { ctx, props, cardEfforts, state: proc.state });
 		}),
 	);
 
@@ -592,7 +671,7 @@ export async function buildModelLimits(
 
 	/** Models whose engine signals thinking support; a silent engine stays out. */
 	const reasoningByModel = new Map<string, boolean>();
-	/** The `reasoning_effort` values a model's chat template lists; a template that names none stays out. */
+	/** The `reasoning_effort` levels a model accepts: from its chat template, else its model card. A model that gives neither stays out. */
 	const reasoningEffortsByModel = new Map<string, string[]>();
 	const managementBase = buildManagementBaseUrl(config);
 	const skipModels = contextOverrides ? new Set(Object.keys(contextOverrides)) : undefined;
@@ -618,7 +697,8 @@ export async function buildModelLimits(
 			if (reasoning === true) {
 				reasoningByModel.set(id, true);
 			}
-			const efforts = detectReasoningEfforts(info.props.chat_template);
+			// The template vocabulary wins; the model card answers when no template was readable.
+			const efforts = detectReasoningEfforts(info.props.chat_template) ?? info.cardEfforts;
 			if (efforts !== undefined) {
 				reasoningEffortsByModel.set(id, efforts);
 			}

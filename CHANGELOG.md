@@ -8,6 +8,12 @@ is staging for the next release. See `AGENTS.md` for the rules.
 
 ## Unreleased
 
+- A model whose `/props` hides its chat template (radiance) no longer gets a
+  guessed effort vocabulary. The extension now reads the effort levels from
+  the engine's model card (`/upstream/<id>/v1/models/<id>`) when no template
+  vocabulary was readable. A pi `medium` on such a model maps to the next
+  lower level the template takes — `high` on radiance's low/high/xhigh ladder —
+  instead of a `medium` the engine rejects.
 - A dropped status stream no longer logs a retry line to stderr. The retry
   itself is unchanged: capped exponential backoff with jitter.
 - A config load failure during a model switch prints one stderr line naming

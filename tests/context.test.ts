@@ -9,6 +9,7 @@ import {
 	detectReasoningEfforts,
 	extractContextFromModelEntry,
 	extractMaxTokensFromModelEntry,
+	extractReasoningEffortsFromCard,
 	parseContextFromCmd,
 	resolveContextWindow,
 	resolveMaxTokens,
@@ -257,6 +258,46 @@ describe("detectReasoningEfforts", () => {
 	it("returns undefined when the template names no effort vocabulary", () => {
 		expect(detectReasoningEfforts("{%- if enable_thinking %}")).toBeUndefined();
 		expect(detectReasoningEfforts(undefined)).toBeUndefined();
+	});
+});
+// --- extractReasoningEffortsFromCard (unit) ---------------------------------
+
+describe("extractReasoningEffortsFromCard", () => {
+	it("reads the levels from a capabilities object and drops the off-words", () => {
+		expect(
+			extractReasoningEffortsFromCard({
+				id: "m",
+				capabilities: { reasoning_efforts: ["none", "minimal", "low", "high", "xhigh"] },
+			}),
+		).toEqual(["low", "high", "xhigh"]);
+	});
+
+	it("reads a capabilities member that arrives as a JSON string", () => {
+		expect(
+			extractReasoningEffortsFromCard({
+				capabilities: JSON.stringify({ reasoning_efforts: ["low", "medium", "high"] }),
+			}),
+		).toEqual(["low", "medium", "high"]);
+	});
+
+	it("returns undefined when the card names no levels", () => {
+		expect(extractReasoningEffortsFromCard({ id: "m" })).toBeUndefined();
+		expect(extractReasoningEffortsFromCard({ capabilities: {} })).toBeUndefined();
+		expect(extractReasoningEffortsFromCard({ capabilities: { reasoning_efforts: null } })).toBeUndefined();
+		expect(extractReasoningEffortsFromCard({ capabilities: { reasoning_efforts: [] } })).toBeUndefined();
+	});
+
+	it("returns undefined when only the off-words are listed", () => {
+		expect(
+			extractReasoningEffortsFromCard({ capabilities: { reasoning_efforts: ["none", "minimal"] } }),
+		).toBeUndefined();
+	});
+
+	it("returns undefined for a malformed card", () => {
+		expect(extractReasoningEffortsFromCard(undefined)).toBeUndefined();
+		expect(extractReasoningEffortsFromCard("card")).toBeUndefined();
+		expect(extractReasoningEffortsFromCard({ capabilities: "{not json" })).toBeUndefined();
+		expect(extractReasoningEffortsFromCard({ capabilities: { reasoning_efforts: [1, 2] } })).toBeUndefined();
 	});
 });
 // --- detectAnswerNow (unit) --------------------------------------------------
@@ -586,6 +627,73 @@ describe("buildModelLimits", () => {
 		expect(result.detectedByModel.get("model-1")?.reasoningEfforts).toEqual(["low", "high", "xhigh"]);
 	});
 
+	it("reads reasoningEfforts from the engine's model card when /props names no template", async () => {
+		// The radiance shape: /props carries caps but no template text, and the model
+		// card publishes the probed levels.
+		const handler = (url: string | URL | Request): Response => {
+			const u = typeof url === "string" ? url : url.toString();
+			if (u.endsWith("/running")) {
+				return jsonResponse({
+					running: [{ model: "qwen4-35b-a3b-radiance", state: "ready" }],
+				});
+			}
+			if (u.includes("/props")) {
+				return jsonResponse({
+					default_generation_settings: { n_ctx: 200000 },
+					build_info: "radiance 2.6.0",
+					chat_template: "",
+					chat_template_caps: { supports_preserve_reasoning: true },
+				});
+			}
+			if (u === "http://127.0.0.1:8080/upstream/qwen4-35b-a3b-radiance/v1/models/qwen4-35b-a3b-radiance") {
+				return jsonResponse({
+					id: "qwen4-35b-a3b-radiance",
+					capabilities: { reasoning_efforts: ["none", "minimal", "low", "high", "xhigh"] },
+				});
+			}
+			return jsonResponse({ error: { message: "not found" } }, 404);
+		};
+		const spy = mockFetch(handler);
+		const result = await buildModelLimits([createEntry({ id: "qwen4-35b-a3b-radiance" })], createInstance());
+
+		expect(result.reasoningEffortsByModel.get("qwen4-35b-a3b-radiance")).toEqual(["low", "high", "xhigh"]);
+		expect(result.detectedByModel.get("qwen4-35b-a3b-radiance")?.reasoningEfforts).toEqual([
+			"low",
+			"high",
+			"xhigh",
+		]);
+		const urls = spy.mock.calls.map((c) => String(c[0]));
+		expect(urls).toContain(
+			"http://127.0.0.1:8080/upstream/qwen4-35b-a3b-radiance/v1/models/qwen4-35b-a3b-radiance",
+		);
+	});
+
+	it("prefers the template vocabulary and skips the model card probe when the template names levels", async () => {
+		const template = '{%- if reasoning_effort in ["low", "medium", "high"] %}...{%- endif %}';
+		const spy = mockFetch(
+			withRunning(
+				jsonResponse({ running: [{ model: "model-1", state: "ready" }] }),
+				routeProps({ "model-1": { chat_template: template } }),
+			),
+		);
+		const result = await buildModelLimits([createEntry({ id: "model-1" })], createInstance());
+
+		expect(result.reasoningEffortsByModel.get("model-1")).toEqual(["low", "medium", "high"]);
+		const urls = spy.mock.calls.map((c) => String(c[0]));
+		expect(urls.some((u) => u.includes("/v1/models/"))).toBe(false);
+	});
+
+	it("does not probe the model card for a model that is not ready", async () => {
+		const spy = mockFetch(
+			withRunning(jsonResponse({ running: [{ model: "model-1", state: "starting" }] }), () =>
+				jsonResponse({ chat_template_caps: { supports_preserve_reasoning: true } }),
+			),
+		);
+		await buildModelLimits([createEntry({ id: "model-1" })], createInstance());
+
+		const urls = spy.mock.calls.map((c) => String(c[0]));
+		expect(urls.some((u) => u.includes("/v1/models/"))).toBe(false);
+	});
 	it("detects reasoning from the chat template of a non-llama.cpp engine", async () => {
 		const template = "{%- if enable_thinking is true %}{{ reasoning_effort }}{% endif %}{{ '<think>' }}";
 		mockFetch(

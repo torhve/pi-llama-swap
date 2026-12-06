@@ -128,8 +128,8 @@ export function buildThinkingLevelMap(efforts: string[] | undefined): Record<str
  * @param runningStateByModel - llama-swap process state per model id (GET /running).
  * @param preserveThinkingByModel - Resolved preserve-thinking setting per model id
  *   (`false` = stop replaying past thinking; absent or true = today's behaviour).
- * @param reasoningEffortsByModel - The `reasoning_effort` values each model's chat
- *   template lists; absent leaves the default low/medium/xhigh mapping.
+ * @param reasoningEffortsByModel - The `reasoning_effort` levels each model accepts, from
+ *   its chat template or its engine's model card; absent leaves the default low/medium/xhigh mapping.
  * @returns Pi-compatible model configs.
  */
 export function mapOpenAIModelsToPi(

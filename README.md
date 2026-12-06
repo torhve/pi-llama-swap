@@ -148,7 +148,7 @@ Context size is auto-detected from llama-swap's `/v1/models` and `/running` endp
 
 ### Model capabilities cache
 
-Discovered per-model capabilities — reasoning (thinking) support, the `reasoning_effort` tiers the chat template lists, image input, context window, max output tokens, the answer-now capability, and the engine name and build string — are cached in the config file under `modelCapabilities` (per instance). The cache is:
+Discovered per-model capabilities — reasoning (thinking) support, the `reasoning_effort` levels the chat template or the engine's model card names, image input, context window, max output tokens, the answer-now capability, and the engine name and build string — are cached in the config file under `modelCapabilities` (per instance). The cache is:
 
 - **Written** on every successful provider refresh: at startup (from the `/v1/models` entries, which cover models that are not loaded, plus `/props` for models already running) and after the first response of each model (once it is loaded and `/props` is readable).
 - **Used** at startup for models that are not currently running, so pi knows e.g. thinking support *before* the first request.
@@ -165,6 +165,12 @@ names no model. Neither probe loads a model: `?model=` carries `autoload=false`,
 answer 409 instead of starting one, and `/upstream/<id>/props` runs only after that probe answers 404
 for a model `/running` reported ready. A reverse proxy in front of llama-swap must forward
 `/upstream/<id>/props` for that probe to work.
+A ready model whose `/props` answered but named no template vocabulary is also asked for its
+model card at `/upstream/<id>/v1/models/<id>`: engines that hide the template text behind a
+local-operator gate (radiance does) publish the effort levels they probed at startup there
+instead. The same ready-and-answered gate applies, and the reverse proxy must forward the
+`/upstream/` prefix for the probe to work. The probe costs one request per refresh for every
+ready model whose `/props` names no template vocabulary.
 Precedence (highest wins): user `contextOverrides` > live detection (`/running` + `/props`) > `/v1/models` entries > cache > defaults (256K context; max tokens default to half the context window, since servers typically run llama.cpp with `n_predict -1`). Image input is the exception: a `true` from **any** source wins, because llama-swap declares it per model in `/v1/models` even when the model is unloaded.
 
 Max output tokens have a second user override: `maxTokensOverrides`, a prefix map of model id → tokens. Keys are prefixes — a model id matches any key it starts with — and the longest matching key wins, so `"llama": 8192` covers `llama-3-8b` and `"llama-3": 16384` beats it for `llama-3-8b`. The override beats every discovered value, including the cached one, and is re-applied to a restored catalog on a later offline session. It is not written to the `modelCapabilities` cache — it is a static setting, not a discovered fact. An unknown model id with no matching prefix is unchanged.
