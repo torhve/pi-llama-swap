@@ -6,6 +6,17 @@ package root and prints the version sections newer than the version it last reco
 form `## X.Y.Z — YYYY-MM-DD` and put the newest section first. `## Unreleased` is not an entry: it
 is staging for the next release. See `AGENTS.md` for the rules.
 
+## Unreleased
+
+- The status stream gets one connect attempt per session. When a stream never
+  opens — a vhost that blocks `/api/events`, a refused port — the extension
+  shows one warning toast that live model tags are off and that this is
+  harmless, and leaves the instance alone for the rest of the session; the catalog probes
+  keep the tags current. This covers transient failures too: a rig still
+  asleep at session start, or a network blip, ends the live tags for that
+  session. The next session tries again. A stream that opened and later
+  dropped still retries after a capped exponential backoff.
+
 ## 0.5.0 — 2026-12-04
 
 - Save `pi-llama-swap.json` atomically: a save writes a temporary file beside

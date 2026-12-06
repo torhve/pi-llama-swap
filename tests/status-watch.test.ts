@@ -22,6 +22,8 @@ interface FakeWatcher {
 	signal: AbortSignal;
 	onStateChanged: (entries: ModelEventEntry[], fullSnapshot: boolean) => void;
 	streamLogger: (message: string) => void;
+	/** Fires the watcher's one-shot report that the stream never opened. */
+	reportUnavailable: (reason: string) => void;
 	cleanup: ReturnType<typeof vi.fn>;
 }
 
@@ -47,6 +49,7 @@ function createHarness(
 			signal: options.signal as AbortSignal,
 			onStateChanged: options.onModelStateChanged,
 			streamLogger: options.logger ?? (() => {}),
+			reportUnavailable: options.onUnavailable ?? (() => {}),
 			cleanup,
 		});
 		return cleanup;
@@ -54,6 +57,7 @@ function createHarness(
 	const logger = vi.fn();
 	const onTrigger = vi.fn();
 	const onCancel = vi.fn();
+	const onUnavailable = vi.fn();
 	const loader = loadConfig ?? (async () => CONFIG);
 	const manager = createStatusWatchManager({
 		loadConfig: loader,
@@ -61,8 +65,9 @@ function createHarness(
 		logger,
 		onTrigger,
 		onCancel,
+		onUnavailable,
 	});
-	return { manager, watchers, startStatusWatcher, logger, onTrigger, onCancel, loader };
+	return { manager, watchers, startStatusWatcher, logger, onTrigger, onCancel, onUnavailable, loader };
 }
 
 /** Lets a start path that awaits the loader run to completion. */
@@ -408,6 +413,56 @@ describe("status watch change filter", () => {
 		watchers[0].streamLogger("status stream disconnected (boom); retrying");
 
 		expect(logger).toHaveBeenCalledWith("swap-a status stream: status stream disconnected (boom); retrying");
+	});
+	it("reports unavailable to the caller once and leaves the instance alone", async () => {
+		const { manager, watchers, startStatusWatcher, logger, onUnavailable } = createHarness();
+
+		manager.sync("swap-a");
+		await flush();
+		watchers[0].reportUnavailable("GET /api/events failed: HTTP 403");
+
+		// One warning, naming the instance, the reason, and the harmless fallback.
+		expect(logger).toHaveBeenCalledTimes(1);
+		expect(logger).toHaveBeenCalledWith(
+			"swap-a: status stream unavailable (GET /api/events failed: HTTP 403); the watcher does not retry this session. Catalog probes still update the model tags — this is harmless",
+		);
+		expect(onUnavailable).toHaveBeenCalledTimes(1);
+		expect(onUnavailable).toHaveBeenCalledWith("swap-a", "GET /api/events failed: HTTP 403");
+
+		// Re-selecting the instance starts nothing and reports nothing again.
+		manager.sync("swap-a");
+		await flush();
+		expect(startStatusWatcher).toHaveBeenCalledTimes(1);
+		expect(logger).toHaveBeenCalledTimes(1);
+		expect(onUnavailable).toHaveBeenCalledTimes(1);
+
+		// Switching away and back also stays quiet: the instance is left alone.
+		manager.sync("swap-b");
+		await flush();
+		manager.sync("swap-a");
+		await flush();
+		expect(startStatusWatcher).toHaveBeenCalledTimes(2);
+		expect(logger).toHaveBeenCalledTimes(1);
+		expect(onUnavailable).toHaveBeenCalledTimes(1);
+	});
+
+	it("stop() gives every instance a fresh attempt", async () => {
+		const { manager, watchers, startStatusWatcher, logger } = createHarness();
+
+		manager.sync("swap-a");
+		await flush();
+		watchers[0].reportUnavailable("connection refused");
+		expect(logger).toHaveBeenCalledTimes(1);
+
+		manager.stop();
+		manager.sync("swap-a");
+		await flush();
+		expect(startStatusWatcher).toHaveBeenCalledTimes(2);
+		expect(logger).toHaveBeenCalledTimes(1);
+
+		// The fresh watcher warns again if its stream also fails.
+		watchers[1].reportUnavailable("connection refused");
+		expect(logger).toHaveBeenCalledTimes(2);
 	});
 });
 

@@ -3,11 +3,14 @@
  *
  * One watcher runs at a time, for the llama-swap instance that owns the model
  * the user selected. Watching every configured instance would pay one SSE
- * connection each, wake a provider refresh from a provider the session never
- * uses, and let a dead idle instance reconnect forever.
+ * connection each and wake a provider refresh from a provider the session
+ * never uses.
  *
  * The caller states what it wants with `sync(instanceId | null)`; this module
  * decides whether that is already true and otherwise switches the stream over.
+ * When a stream never opened — a vhost that blocks /api/events, a refused
+ * port — the manager warns once and leaves the instance alone for the rest of
+ * the session: the catalog probes carry the model tags.
  */
 
 import type { ModelEventEntry, startStatusWatcher } from "./events.js";
@@ -28,6 +31,13 @@ export interface StatusWatchManagerOptions {
 	onTrigger: (instanceId: string) => void;
 	/** Drop a pending trigger. Runs whenever a watcher stops or switches away. */
 	onCancel: () => void;
+	/**
+	 * One instance's stream reported unavailable: the connect attempt failed and
+	 * the watcher will not retry this session. The caller decides the surface —
+	 * a notify toast, a footer status, nothing. The manager warns once per
+	 * instance per session and then leaves the instance alone.
+	 */
+	onUnavailable?: (instanceId: string, reason: string) => void;
 }
 
 export interface StatusWatchManager {
@@ -47,7 +57,7 @@ export interface StatusWatchManager {
  * @returns The manager the session handlers drive.
  */
 export function createStatusWatchManager(options: StatusWatchManagerOptions): StatusWatchManager {
-	const { loadConfig, startStatusWatcher, logger, onTrigger, onCancel } = options;
+	const { loadConfig, startStatusWatcher, logger, onTrigger, onCancel, onUnavailable } = options;
 
 	/** Instance whose config lookup is in flight; a repeat request while it runs is a no-op. */
 	let startingInstanceId: string | null = null;
@@ -57,6 +67,8 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 	let cleanup: (() => void) | undefined;
 	/** Bumped on every switch; an async start only lands on its own generation. */
 	let generation = 0;
+	/** Instances whose stream reported unavailable; warned once, then left alone. */
+	const unavailable = new Set<string>();
 
 	const stopActive = () => {
 		abortController?.abort();
@@ -69,7 +81,8 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 	/**
 	 * True when the request needs no action: this instance is watched or its
 	 * config lookup is running; nothing runs when the request is null. A start
-	 * that failed leaves neither marker set, so the next request retries.
+	 * that failed leaves neither marker set, so the next request runs the start
+	 * path again; an instance whose stream reported unavailable is skipped there.
 	 */
 	const isSatisfied = (instanceId: string | null) => {
 		if (instanceId === null) {
@@ -133,11 +146,26 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 			logger(`${instanceId}: no status watcher: not a configured instance`);
 			return;
 		}
+		if (unavailable.has(instanceId)) {
+			// Warned once already this session; stay quiet.
+			return;
+		}
 		const abort = new AbortController();
 		const stopStream = startStatusWatcher(instance, {
 			signal: abort.signal,
 			logger: (message) => logger(`${instanceId} status stream: ${message}`),
 			onModelStateChanged: buildOnModelStateChanged(instanceId),
+			onUnavailable: (reason) => {
+				unavailable.add(instanceId);
+				logger(
+					`${instanceId}: status stream unavailable (${reason}); the watcher does not retry this session. Catalog probes still update the model tags — this is harmless`,
+				);
+				onUnavailable?.(instanceId, reason);
+				if (activeInstanceId === instanceId) {
+					// The failed watcher is done: the active slot goes free.
+					stopActive();
+				}
+			},
 		});
 		// Only a stream that connected may occupy the active slot.
 		abortController = abort;
@@ -174,6 +202,9 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 	const stop = () => {
 		generation += 1;
 		startingInstanceId = null;
+		// A stop forgets the session's watching, unavailable instances included:
+		// the next sync gets every instance a fresh attempt.
+		unavailable.clear();
 		stopActive();
 		onCancel();
 	};

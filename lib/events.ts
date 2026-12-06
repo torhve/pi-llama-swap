@@ -7,10 +7,10 @@
  * backend that never reports progress still gets state transitions — that is
  * all the model tags need.
  *
- * A dropped connection is logged once and retried after a capped exponential
- * backoff with jitter; a clean end of stream counts as a drop. The cleanup
- * function stops everything: it aborts the in-flight request, the read loop,
- * and any pending retry, so it needs no caller signal.
+ * The watcher makes one connect attempt per session and retries only a stream
+ * that opened before. The cleanup function stops everything: it aborts the
+ * in-flight request, the read loop, and any pending retry, so it needs no
+ * caller signal.
  */
 
 import type { LlamaSwapInstance } from "./types.js";
@@ -48,6 +48,12 @@ export interface StatusWatcherOptions {
 	onModelStateChanged(changed: ModelEventEntry[], fullSnapshot: boolean): void;
 	/** Optional logger; receives one line per failure, rate-limited to once per LOG_INTERVAL_MS. */
 	logger?: (message: string) => void;
+	/**
+	 * The stream never opened and the watcher gave up on it for this session.
+	 * Fires at most once, with the reason. The catalog probes carry the model
+	 * tags on from here; the caller decides what the user sees.
+	 */
+	onUnavailable?: (reason: string) => void;
 	/** Aborts the stream (e.g. session shutdown). */
 	signal?: AbortSignal;
 }
@@ -135,16 +141,20 @@ export function createBatcher(delayMs: number, onBatch: () => void): { schedule(
  * with the models whose state changed. Every (re)connect treats its first
  * snapshot as new — the whole snapshot is reported once — because stale live
  * tags are worse than one redundant refresh. Changes are coalesced (300 ms
- * quiet period) and a dropped stream reconnects after a capped exponential
- * backoff with jitter.
+ * quiet period). The first connect attempt gets one try: when the stream never
+ * opens, the watcher reports through `onUnavailable` and stops, because the
+ * catalog probes carry the model tags anyway. A stream that opened and later
+ * dropped reconnects after a capped exponential backoff with jitter; a clean
+ * end of stream counts as a drop.
  *
  * @param instance - The llama-swap instance to watch.
- * @param options - Change callback, logger, optional abort signal.
+ * @param options - Change callback, logger, unavailable report, optional abort
+ *   signal.
  * @returns A cleanup function that stops the stream, its retry loop, and any
  *   pending callback. It is idempotent.
  */
 export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusWatcherOptions): () => void {
-	const { onModelStateChanged, logger, signal } = options;
+	const { onModelStateChanged, logger, onUnavailable, signal } = options;
 	const managementBase = buildManagementBaseUrl(instance);
 	let closed = false;
 	let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -153,6 +163,8 @@ export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusW
 	const lastStates = new Map<string, string>();
 	let failures = 0;
 	let lastLoggedAt = 0;
+	/** True once a connection opened; only a later drop may then retry. */
+	let everConnected = false;
 
 	// A signal that is already aborted has nothing to watch.
 	if (signal?.aborted) {
@@ -308,6 +320,9 @@ export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusW
 		if (!response.body) {
 			throw new Error("GET /api/events returned no body");
 		}
+		// The stream opened: a later end of stream is a drop, not a failed
+		// first attempt, and may retry.
+		everConnected = true;
 		const reader = response.body.getReader();
 		const decoder = new TextDecoder();
 		let buffer = "";
@@ -350,6 +365,14 @@ export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusW
 					return;
 				}
 				const message = err instanceof Error ? err.message : String(err);
+				if (!everConnected) {
+					// One connect attempt per session: a stream that never
+					// opened is unavailable, not broken. Stop first, then
+					// report; the catalog probes carry the tags.
+					stop();
+					onUnavailable?.(message);
+					return;
+				}
 				log(`status stream disconnected (${message}); retrying`);
 			}
 			if (closed || abort.signal.aborted) {

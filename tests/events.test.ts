@@ -384,55 +384,79 @@ describe("startStatusWatcher", () => {
 		expect(spy).not.toHaveBeenCalled();
 	});
 
-	it("logs once per retry interval and exits when aborted", async () => {
-		mockFetch(() => {
-			throw new Error("connection refused");
-		});
-		const logs: string[] = [];
-		const controller = new AbortController();
-
-		startStatusWatcher(createInstance(), {
-			signal: controller.signal,
-			logger: (message) => logs.push(message),
-			onModelStateChanged: () => {},
-		});
-
-		await vi.waitFor(() => expect(logs.length).toBeGreaterThan(0));
-		const count = logs.length;
-		controller.abort();
-
-		expect(count).toBeGreaterThan(0);
-		// Aborting mid-retry must not leave a loop behind: only the first log fires.
-		await flush();
-		expect(logs.length).toBe(count);
-	});
-
-	it("backs off between retries and stops on cleanup", async () => {
+	it("gives up after one failed connect attempt and reports unavailable", async () => {
 		vi.useFakeTimers();
 		const spy = mockFetch(() => {
 			throw new Error("connection refused");
 		});
+		const logs: string[] = [];
+		const unavailable: string[] = [];
+
+		startStatusWatcher(createInstance(), {
+			logger: (message) => logs.push(message),
+			onUnavailable: (reason) => unavailable.push(reason),
+			onModelStateChanged: () => {},
+		});
+
+		await vi.advanceTimersByTimeAsync(0);
+		expect(spy).toHaveBeenCalledTimes(1);
+		// One attempt, one report: the watcher stops instead of retrying, and
+		// the retrying log line never fires for a stream that never opened.
+		expect(unavailable).toEqual(["connection refused"]);
+		expect(logs).toEqual([]);
+
+		// Well past the retry window: no second attempt, no second report.
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(spy).toHaveBeenCalledTimes(1);
+		expect(unavailable).toHaveLength(1);
+	});
+
+	it("backs off retries after a stream that connected and dropped", async () => {
+		vi.useFakeTimers();
+		let connects = 0;
+		const spy = mockFetch(() => {
+			connects += 1;
+			if (connects === 1) {
+				// A stream that opens, sends nothing, and ends cleanly: a drop.
+				return new Response(
+					new ReadableStream<Uint8Array>({
+						start(controller) {
+							controller.close();
+						},
+					}),
+					{ status: 200 },
+				);
+			}
+			throw new Error("connection refused");
+		});
+		const logs: string[] = [];
 
 		const cleanup = startStatusWatcher(createInstance(), {
+			logger: (message) => logs.push(message),
 			onModelStateChanged: () => {},
 		});
 
 		await vi.advanceTimersByTimeAsync(0);
 		expect(spy).toHaveBeenCalledTimes(1);
 
-		// First retry: 2 s ± 25%, so nothing before 1.5 s and one by 2.6 s.
+		// The drop retries after 2 s ± 25%: nothing before 1.5 s, one by 2.6 s.
 		await vi.advanceTimersByTimeAsync(1_400);
 		expect(spy).toHaveBeenCalledTimes(1);
 		await vi.advanceTimersByTimeAsync(1_200);
 		expect(spy).toHaveBeenCalledTimes(2);
+		// The retry could not connect, but the stream had opened before: the
+		// watcher keeps backing off instead of giving up, and says so.
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toContain("status stream disconnected");
 
-		// Second retry doubles: at 4 s total it cannot have fired yet.
-		await vi.advanceTimersByTimeAsync(1_400);
-		expect(spy).toHaveBeenCalledTimes(2);
+		// The next retry doubles: by 5 s past the failure it cannot have fired
+		// before 3 s, and must have fired after 5 s.
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(spy).toHaveBeenCalledTimes(3);
 
 		cleanup();
 		await vi.advanceTimersByTimeAsync(120_000);
-		expect(spy).toHaveBeenCalledTimes(2);
+		expect(spy).toHaveBeenCalledTimes(3);
 	});
 
 	it("reports the first snapshot after a reconnect in full, even when nothing changed", async () => {
