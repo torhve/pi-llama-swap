@@ -1,5 +1,5 @@
 {
-  "name": "@danielmeneses/pi-llama-swap",
+  "name": "@torhve/pi-llama-swap",
   "version": "0.6.0",
   "description": "Pi extension: llama-swap provider with dynamic model discovery",
   "type": "module",
@@ -35,17 +35,17 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/danielmeneses/pi-llama-swap.git"
+    "url": "git+https://github.com/torhve/pi-llama-swap.git"
   },
   "keywords": [
     "pi-extension",
     "pi-package",
     "pi"
   ],
-  "author": "Daniel Meneses",
+  "author": "Tor Hveem <tor@hveem.no> (fork of Daniel Meneses' pi-llama-swap)",
   "license": "Apache-2.0",
   "bugs": {
-    "url": "https://github.com/danielmeneses/pi-llama-swap/issues"
+    "url": "https://github.com/torhve/pi-llama-swap/issues"
   },
-  "homepage": "https://github.com/danielmeneses/pi-llama-swap#readme"
+  "homepage": "https://github.com/torhve/pi-llama-swap#readme"
 }
