@@ -21,7 +21,6 @@ interface FakeWatcher {
 	instanceId: string;
 	signal: AbortSignal;
 	onStateChanged: (entries: ModelEventEntry[], fullSnapshot: boolean) => void;
-	streamLogger: (message: string) => void;
 	/** Fires the watcher's one-shot report that the stream never opened. */
 	reportUnavailable: (reason: string) => void;
 	cleanup: ReturnType<typeof vi.fn>;
@@ -48,7 +47,6 @@ function createHarness(
 			instanceId: instance.id,
 			signal: options.signal as AbortSignal,
 			onStateChanged: options.onModelStateChanged,
-			streamLogger: options.logger ?? (() => {}),
 			reportUnavailable: options.onUnavailable ?? (() => {}),
 			cleanup,
 		});
@@ -407,13 +405,6 @@ describe("status watch change filter", () => {
 		expect(onTrigger).toHaveBeenCalledTimes(1);
 	});
 
-	it("names the instance in stream log lines", async () => {
-		const { watchers, logger } = await watching(["model-1"]);
-
-		watchers[0].streamLogger("status stream disconnected (boom); retrying");
-
-		expect(logger).toHaveBeenCalledWith("swap-a status stream: status stream disconnected (boom); retrying");
-	});
 	it("reports unavailable to the caller once and leaves the instance alone", async () => {
 		const { manager, watchers, startStatusWatcher, logger, onUnavailable } = createHarness();
 

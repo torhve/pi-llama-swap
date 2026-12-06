@@ -153,7 +153,6 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 		const abort = new AbortController();
 		const stopStream = startStatusWatcher(instance, {
 			signal: abort.signal,
-			logger: (message) => logger(`${instanceId} status stream: ${message}`),
 			onModelStateChanged: buildOnModelStateChanged(instanceId),
 			onUnavailable: (reason) => {
 				unavailable.add(instanceId);

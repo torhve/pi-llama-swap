@@ -165,7 +165,7 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 	// The manager stops the previous watcher before it looks the next instance
 	// up, so a quick model switch cannot leave two streams running.
 	const statusWatch = createStatusWatchManager({
-		loadConfig: () => loadConfigSafe(undefined),
+		loadConfig,
 		startStatusWatcher,
 		logger: (message) => console.warn(`[llama-swap] ${message}`),
 		onTrigger: (instanceId) => {

@@ -25,8 +25,6 @@ const RETRY_MAX_DELAY_MS = 60_000;
 /** A retry delay is varied by up to this fraction either way, so several
  *  instances do not reconnect in step. */
 const RETRY_JITTER_RATIO = 0.25;
-/** How often a persistently failing stream is logged. */
-const LOG_INTERVAL_MS = 60_000;
 
 /** One model's state as seen on the /api/events stream. */
 export interface ModelEventEntry {
@@ -46,8 +44,6 @@ export interface StatusWatcherOptions {
 	 * the model that vanished.
 	 */
 	onModelStateChanged(changed: ModelEventEntry[], fullSnapshot: boolean): void;
-	/** Optional logger; receives one line per failure, rate-limited to once per LOG_INTERVAL_MS. */
-	logger?: (message: string) => void;
 	/**
 	 * The stream never opened and the watcher gave up on it for this session.
 	 * Fires at most once, with the reason. The catalog probes carry the model
@@ -148,13 +144,13 @@ export function createBatcher(delayMs: number, onBatch: () => void): { schedule(
  * end of stream counts as a drop.
  *
  * @param instance - The llama-swap instance to watch.
- * @param options - Change callback, logger, unavailable report, optional abort
+ * @param options - Change callback, unavailable report, optional abort
  *   signal.
  * @returns A cleanup function that stops the stream, its retry loop, and any
  *   pending callback. It is idempotent.
  */
 export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusWatcherOptions): () => void {
-	const { onModelStateChanged, logger, onUnavailable, signal } = options;
+	const { onModelStateChanged, onUnavailable, signal } = options;
 	const managementBase = buildManagementBaseUrl(instance);
 	let closed = false;
 	let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -162,7 +158,6 @@ export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusW
 	/** State per model id as of the last reported snapshot; cleared on (re)connect. */
 	const lastStates = new Map<string, string>();
 	let failures = 0;
-	let lastLoggedAt = 0;
 	/** True once a connection opened; only a later drop may then retry. */
 	let everConnected = false;
 
@@ -172,18 +167,6 @@ export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusW
 	}
 
 	const abort = new AbortController();
-
-	const log = (message: string) => {
-		if (!logger) {
-			return;
-		}
-		const now = Date.now();
-		if (now - lastLoggedAt < LOG_INTERVAL_MS) {
-			return;
-		}
-		lastLoggedAt = now;
-		logger(message);
-	};
 
 	/** Next retry delay: doubling from the base, capped, then jittered. */
 	const nextRetryDelay = () => {
@@ -373,7 +356,6 @@ export function startStatusWatcher(instance: LlamaSwapInstance, options: StatusW
 					onUnavailable?.(message);
 					return;
 				}
-				log(`status stream disconnected (${message}); retrying`);
 			}
 			if (closed || abort.signal.aborted) {
 				return;

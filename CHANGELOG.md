@@ -6,6 +6,14 @@ package root and prints the version sections newer than the version it last reco
 form `## X.Y.Z — YYYY-MM-DD` and put the newest section first. `## Unreleased` is not an entry: it
 is staging for the next release. See `AGENTS.md` for the rules.
 
+## Unreleased
+
+- A dropped status stream no longer logs a retry line to stderr. The retry
+  itself is unchanged: capped exponential backoff with jitter.
+- A config load failure during a model switch prints one stderr line naming
+  the instance, instead of two: the status watcher loads the config directly
+  and reports the failure itself.
+
 ## 0.6.0 — 2026-12-06
 
 - The status stream gets one connect attempt per session. When a stream never

@@ -389,21 +389,17 @@ describe("startStatusWatcher", () => {
 		const spy = mockFetch(() => {
 			throw new Error("connection refused");
 		});
-		const logs: string[] = [];
 		const unavailable: string[] = [];
 
 		startStatusWatcher(createInstance(), {
-			logger: (message) => logs.push(message),
 			onUnavailable: (reason) => unavailable.push(reason),
 			onModelStateChanged: () => {},
 		});
 
 		await vi.advanceTimersByTimeAsync(0);
 		expect(spy).toHaveBeenCalledTimes(1);
-		// One attempt, one report: the watcher stops instead of retrying, and
-		// the retrying log line never fires for a stream that never opened.
+		// One attempt, one report: the watcher stops instead of retrying.
 		expect(unavailable).toEqual(["connection refused"]);
-		expect(logs).toEqual([]);
 
 		// Well past the retry window: no second attempt, no second report.
 		await vi.advanceTimersByTimeAsync(120_000);
@@ -429,10 +425,8 @@ describe("startStatusWatcher", () => {
 			}
 			throw new Error("connection refused");
 		});
-		const logs: string[] = [];
 
 		const cleanup = startStatusWatcher(createInstance(), {
-			logger: (message) => logs.push(message),
 			onModelStateChanged: () => {},
 		});
 
@@ -445,9 +439,7 @@ describe("startStatusWatcher", () => {
 		await vi.advanceTimersByTimeAsync(1_200);
 		expect(spy).toHaveBeenCalledTimes(2);
 		// The retry could not connect, but the stream had opened before: the
-		// watcher keeps backing off instead of giving up, and says so.
-		expect(logs).toHaveLength(1);
-		expect(logs[0]).toContain("status stream disconnected");
+		// watcher keeps backing off instead of giving up.
 
 		// The next retry doubles: by 5 s past the failure it cannot have fired
 		// before 3 s, and must have fired after 5 s.
