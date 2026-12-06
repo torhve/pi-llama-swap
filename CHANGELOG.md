@@ -6,7 +6,7 @@ package root and prints the version sections newer than the version it last reco
 form `## X.Y.Z — YYYY-MM-DD` and put the newest section first. `## Unreleased` is not an entry: it
 is staging for the next release. See `AGENTS.md` for the rules.
 
-## Unreleased
+## 0.7.0 — 2026-12-06
 
 - A model whose `/props` hides its chat template (radiance) no longer gets a
   guessed effort vocabulary. The extension now reads the effort levels from
