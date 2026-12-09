@@ -7,7 +7,7 @@
  * Config (optional): <agent-dir>/pi-llama-swap.json overrides defaults.
  */
 
-import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 
 import { configPath, loadConfig, saveContextOverride } from "./lib/config.js";
 import { createBatcher, startStatusWatcher } from "./lib/events.js";
@@ -156,11 +156,6 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 		}
 	});
 
-	// The status-stream watcher may report unavailable long after this extension
-	// loaded. It needs a live session context to toast through; capture it from
-	// the first event that runs, and let the capture go stale on shutdown.
-	let liveCtx: ExtensionContext | undefined;
-
 	// One status stream, pointed at the instance that owns the selected model.
 	// The manager stops the previous watcher before it looks the next instance
 	// up, so a quick model switch cannot leave two streams running.
@@ -176,28 +171,10 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 			pendingStatusInstanceId = undefined;
 			statusRefreshes.cancel();
 		},
-		onUnavailable: (instanceId, reason) => {
-			// The manager already logged the line to stderr. Also toast it, so a
-			// TUI user who never reads stderr sees it once. A captured ctx becomes
-			// a throwing object once pi replaces or closes the session: never let
-			// the toast crash a session.
-			try {
-				if (liveCtx?.hasUI) {
-					liveCtx.ui.notify(
-						`[llama-swap] ${instanceId}: status stream unavailable (${reason}); live model tags are off this session, catalog probes still update the tags — this is harmless`,
-						"warning",
-					);
-				}
-			} catch {
-				/* ctx is stale; the stderr line is the record */
-			}
-		},
 	});
-
 	// Watching is interactive-only: in print/json/list-models modes the process
 	// must not hold an SSE connection, and the picker does not exist to tag.
 	pi.on("session_start", (_event, ctx) => {
-		liveCtx = ctx;
 		if (ctx.mode !== "tui") return;
 		// No model selected, or a model of another provider: watch nothing.
 		statusWatch.sync(instanceIdOfProvider(ctx.model?.provider));
@@ -205,7 +182,6 @@ export default async function llamaSwapExtension(pi: ExtensionAPI): Promise<void
 
 	pi.on("session_shutdown", () => {
 		statusWatch.stop();
-		liveCtx = undefined;
 	});
 
 	// A llama-swap upstream is started by the first provider request. Refresh

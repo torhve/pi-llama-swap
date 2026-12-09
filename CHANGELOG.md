@@ -12,6 +12,9 @@ is staging for the next release. See `AGENTS.md` for the rules.
   no longer logs "failed to persist the model catalog". Pi rejects the pending
   publish with an abort error in that case. The abort is routine, and the next
   refresh stores the catalog as before.
+- The "status stream unavailable" line no longer shows as a warning in the
+  chat area. It is still logged once to stderr per session, and live model
+  tags stay off for that session.
 
 ## 0.7.0 — 2026-12-06
 
