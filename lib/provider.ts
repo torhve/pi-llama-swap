@@ -326,8 +326,13 @@ export function registerLlamaSwapProvider(
 						console.warn(`[llama-swap] pi did not store the model catalog for ${instance.id}`);
 					}
 				} catch (err) {
-					const message = err instanceof Error ? err.message : String(err);
-					console.warn(`[llama-swap] failed to persist the model catalog: ${message}`);
+					// pi rejects the publish with an AbortError when the refresh signal
+					// aborts mid-write (closing the picker, or a newer refresh
+					// superseding this one). That is routine, not a persistence failure.
+					if (!context.signal.aborted) {
+						const message = err instanceof Error ? err.message : String(err);
+						console.warn(`[llama-swap] failed to persist the model catalog: ${message}`);
+					}
 				}
 				return refreshed;
 			} catch (err) {

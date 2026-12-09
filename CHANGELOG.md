@@ -6,6 +6,13 @@ package root and prints the version sections newer than the version it last reco
 form `## X.Y.Z — YYYY-MM-DD` and put the newest section first. `## Unreleased` is not an entry: it
 is staging for the next release. See `AGENTS.md` for the rules.
 
+## Unreleased
+
+- A closed model picker, or a newer refresh that supersedes an in-flight one,
+  no longer logs "failed to persist the model catalog". Pi rejects the pending
+  publish with an abort error in that case. The abort is routine, and the next
+  refresh stores the catalog as before.
+
 ## 0.7.0 — 2026-12-06
 
 - A model whose `/props` hides its chat template (radiance) no longer gets a

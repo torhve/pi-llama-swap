@@ -982,6 +982,32 @@ describe("refreshModels hook", () => {
 		warn.mockRestore();
 	});
 
+	it("stays silent when the publish abort is a routine refresh cancellation", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		stubEmptyRunning();
+		const pi = createMockPi();
+		await provider.refreshProvider(pi as unknown as ExtensionAPI, { instances: [createInstance()] });
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		// pi rejects the publish with an AbortError when the refresh signal
+		// aborts mid-write, such as when the picker closes.
+		const controller = new AbortController();
+		controller.abort();
+
+		const models = await refreshHook(pi)(
+			refreshContext({
+				signal: controller.signal,
+				force: true,
+				publish: async () => {
+					throw new Error("The operation was aborted");
+				},
+			}),
+		);
+
+		expect(models.map((m) => m.id)).toEqual(["model-1"]);
+		expect(warn).not.toHaveBeenCalled();
+		warn.mockRestore();
+	});
 	it("applies the current maxTokensOverrides to a stale stored catalog offline", async () => {
 		const { provider, client } = await loadFresh();
 		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
