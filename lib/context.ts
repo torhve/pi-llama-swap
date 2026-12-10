@@ -355,6 +355,24 @@ export function supportsImageInputEntry(entry: OpenAIModelEntry): boolean {
 }
 
 /**
+ * Returns whether a GET /v1/models entry advertises reasoning (thinking)
+ * support. An id absent from /running — a proxy alias, for example — gets
+ * its only reasoning signal here. A strict `true` is the signal, and anything
+ * else — a missing key, a `false`, a non-boolean — stays out, matching the
+ * vision reader's shape.
+ * @param entry - Model object from the models list.
+ * @returns Whether the entry declares reasoning support.
+ */
+export function supportsReasoningEntry(entry: OpenAIModelEntry): boolean {
+	const record = entry as Record<string, unknown>;
+	const capabilities = record.capabilities;
+	if (!capabilities || typeof capabilities !== "object" || Array.isArray(capabilities)) {
+		return false;
+	}
+	return (capabilities as Record<string, unknown>).reasoning === true;
+}
+
+/**
  * Extracts context length from a /v1/models entry (top-level or nested metadata).
  * @param entry - Model object from llama-swap.
  * @returns Context window in tokens, or undefined.
@@ -650,6 +668,12 @@ export async function buildModelLimits(
 		detectedByModel.set(id, { ...detectedByModel.get(id), ...caps });
 	};
 
+	/** Models whose engine signals thinking support; a silent engine stays out. */
+	const reasoningByModel = new Map<string, boolean>();
+	/** The `reasoning_effort` levels a model accepts: from its chat template, else its model card. A model that gives neither stays out. */
+	const reasoningEffortsByModel = new Map<string, string[]>();
+	/** Effort levels the /v1/models card declares per id, held back so the live probe stays ahead of them. */
+	const catalogEffortsById = new Map<string, string[]>();
 	for (const entry of entries) {
 		const fromEntry = extractContextFromModelEntry(entry);
 		if (fromEntry) {
@@ -667,12 +691,23 @@ export async function buildModelLimits(
 			imageInputByModel.set(entry.id, true);
 			recordDetected(entry.id, { imageInput: true });
 		}
+		// ponyail: an id never listed in /running, such as a proxy alias, gets
+		// no /props probe. Its /v1/models card is the only reasoning path.
+		if (supportsReasoningEntry(entry)) {
+			reasoningByModel.set(entry.id, true);
+			recordDetected(entry.id, { reasoning: true });
+		}
+		// ponyail: an id absent from /running never gets a /props probe, so the
+		// /v1/models card is its only effort source. Hold the card's levels
+		// back and apply them after the probe loop, so a loaded model's
+		// template vocabulary still wins.
+		const entryEfforts = extractReasoningEffortsFromCard(entry);
+		if (entryEfforts !== undefined) {
+			catalogEffortsById.set(entry.id, entryEfforts);
+			recordDetected(entry.id, { reasoningEfforts: entryEfforts });
+		}
 	}
 
-	/** Models whose engine signals thinking support; a silent engine stays out. */
-	const reasoningByModel = new Map<string, boolean>();
-	/** The `reasoning_effort` levels a model accepts: from its chat template, else its model card. A model that gives neither stays out. */
-	const reasoningEffortsByModel = new Map<string, string[]>();
 	const managementBase = buildManagementBaseUrl(config);
 	const skipModels = contextOverrides ? new Set(Object.keys(contextOverrides)) : undefined;
 	const running = await loadRunningModelInfo(managementBase, config.apiKey, signal);
@@ -726,6 +761,17 @@ export async function buildModelLimits(
 		}
 		// Models listed by /running are live upstreams; tag them with their state.
 		runningStateByModel.set(id, info.state ?? "running");
+	}
+
+	// The catalog's declared levels fill the gaps the live probe left: a
+	// The card's declared levels fill the gaps the live probe left: an id
+	// absent from /running, such as a proxy alias, gains a vocabulary here.
+	// Only-if-not-set keeps the probe's template reading ahead of the card;
+	// the cache below fills only what is still unset, so it stays behind both.
+	for (const [id, efforts] of catalogEffortsById) {
+		if (!reasoningEffortsByModel.has(id)) {
+			reasoningEffortsByModel.set(id, efforts);
+		}
 	}
 
 	// ponyail: cache fills gaps for models not discovered live this pass

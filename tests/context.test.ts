@@ -14,6 +14,7 @@ import {
 	resolveContextWindow,
 	resolveMaxTokens,
 	supportsImageInputEntry,
+	supportsReasoningEntry,
 } from "../lib/context.js";
 import { createEntry, createInstance, jsonResponse, mockFetch } from "./mocks.js";
 
@@ -206,6 +207,22 @@ describe("supportsImageInputEntry", () => {
 		expect(supportsImageInputEntry(createEntry({ vision: false }))).toBe(false);
 		expect(supportsImageInputEntry(createEntry({ architecture: {} }))).toBe(false);
 		expect(supportsImageInputEntry(createEntry())).toBe(false);
+	});
+});
+
+// --- supportsReasoningEntry (GET /v1/models entry flag) ----------------------
+
+describe("supportsReasoningEntry", () => {
+	it("reads a strict capabilities.reasoning true", () => {
+		expect(supportsReasoningEntry(createEntry({ capabilities: { reasoning: true } }))).toBe(true);
+	});
+
+	it("stays out on a false, a missing key, or a non-boolean", () => {
+		expect(supportsReasoningEntry(createEntry({ capabilities: { reasoning: false } }))).toBe(false);
+		expect(supportsReasoningEntry(createEntry({ capabilities: { vision: true } }))).toBe(false);
+		expect(supportsReasoningEntry(createEntry({ capabilities: { reasoning: "yes" } }))).toBe(false);
+		expect(supportsReasoningEntry(createEntry({ capabilities: ["reasoning"] }))).toBe(false);
+		expect(supportsReasoningEntry(createEntry())).toBe(false);
 	});
 });
 
@@ -415,6 +432,87 @@ describe("buildModelLimits", () => {
 		expect(result.runningStateByModel.size).toBe(0);
 		expect(result.reasoningByModel.size).toBe(0);
 		expect(result.imageInputByModel.size).toBe(0);
+	});
+
+	it("reads reasoning from the /v1/models card when /running is unreachable", async () => {
+		mockFetch(withRunning("unreachable", () => jsonResponse({})));
+		// An id never listed in /running never gets a /props probe, so the
+		// /v1/models card is its only reasoning path.
+		const entries = [
+			createEntry({ id: "fast", context_length: 200000, capabilities: { reasoning: true } }),
+			createEntry({ id: "quality", context_length: 262144, capabilities: { reasoning: false } }),
+		];
+		const result = await buildModelLimits(entries, createInstance());
+
+		expect(result.reasoningByModel.get("fast")).toBe(true);
+		expect(result.reasoningByModel.has("quality")).toBe(false);
+		expect(result.detectedByModel.get("fast")).toEqual({ contextWindow: 200000, reasoning: true });
+	});
+
+	it("reads reasoning efforts from the /v1/models card when /running is unreachable", async () => {
+		mockFetch(withRunning("unreachable", () => jsonResponse({})));
+		// An id never listed in /running never gets a /props probe, so the
+		// /v1/models card is its only effort source.
+		const entries = [
+			createEntry({
+				id: "fast",
+				context_length: 200000,
+				capabilities: { reasoning: true, reasoning_efforts: ["low", "high", "xhigh"] },
+			}),
+		];
+		const result = await buildModelLimits(entries, createInstance());
+
+		expect(result.reasoningEffortsByModel.get("fast")).toEqual(["low", "high", "xhigh"]);
+		// Catalog-derived levels are a live discovery, so they are cached too.
+		expect(result.detectedByModel.get("fast")?.reasoningEfforts).toEqual(["low", "high", "xhigh"]);
+	});
+
+	it("lets the live template vocabulary beat the catalog's declared levels for a loaded model", async () => {
+		const template = '{%- if reasoning_effort in ["low", "medium", "high"] %}...{%- endif %}';
+		mockFetch(
+			withRunning(
+				jsonResponse({ running: [{ model: "model-1" }] }),
+				routeProps({ "model-1": { chat_template: template } }),
+			),
+		);
+		const entries = [createEntry({ id: "model-1", capabilities: { reasoning_efforts: ["low", "high", "xhigh"] } })];
+		const result = await buildModelLimits(entries, createInstance());
+
+		// The template names low/medium/high; the catalog declared low/high/xhigh.
+		// The live probe reads the engine's actual vocabulary, so it wins.
+		expect(result.reasoningEffortsByModel.get("model-1")).toEqual(["low", "medium", "high"]);
+	});
+
+	it("lets the catalog's declared levels beat a stale cache entry for an unloaded model", async () => {
+		const config = createInstance({
+			modelCapabilities: { "model-1": { reasoning: true, reasoningEfforts: ["low", "medium", "high"] } },
+		});
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const entries = [createEntry({ id: "model-1", capabilities: { reasoning_efforts: ["low", "high", "xhigh"] } })];
+		const result = await buildModelLimits(entries, config);
+
+		// The /v1/models card's declaration is ahead of the persisted cache.
+		expect(result.reasoningEffortsByModel.get("model-1")).toEqual(["low", "high", "xhigh"]);
+	});
+
+	it("reads the catalog-declared efforts back from the cache on a later pass that no longer lists the name", async () => {
+		// Pass 1: the catalog declares the levels for a proxy alias, and they
+		// are recorded for the capabilities cache.
+		mockFetch(withRunning("unreachable", () => jsonResponse({})));
+		const pass1 = await buildModelLimits(
+			[createEntry({ id: "fast", capabilities: { reasoning_efforts: ["low", "high", "xhigh"] } })],
+			createInstance(),
+		);
+		expect(pass1.detectedByModel.get("fast")?.reasoningEfforts).toEqual(["low", "high", "xhigh"]);
+
+		// Pass 2: the catalog no longer lists the name, so the recorded levels
+		// are the only source left.
+		vi.unstubAllGlobals();
+		const config = createInstance({ modelCapabilities: Object.fromEntries(pass1.detectedByModel) });
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const pass2 = await buildModelLimits([], config);
+
+		expect(pass2.reasoningEffortsByModel.get("fast")).toEqual(["low", "high", "xhigh"]);
 	});
 
 	it("reads n_ctx from the proxy /props and defaults the state to running", async () => {

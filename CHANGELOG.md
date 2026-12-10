@@ -8,6 +8,23 @@ is staging for the next release. See `AGENTS.md` for the rules.
 
 ## Unreleased
 
+- A model id that never appears in `/running` — a proxy alias, for example —
+  now registers as thinking-capable when its `/v1/models` card answers
+  `capabilities.reasoning` true. Before, only a live `/props` probe under the
+  exact id could grant thinking, so the alias stayed text-only and pi refused
+  to think on it. A strict `true` is the signal; a missing key, a `false`, or
+  a non-boolean leaves the model unchanged.
+- An alias now also gains the right thinking-level vocabulary. The extension
+  reads `capabilities.reasoning_efforts` from the `/v1/models` card and maps
+  pi's thinking levels onto those tiers. Before, the vocabulary came only
+  from a live `/props` probe, which never runs under an id absent from
+  `/running`, so the alias kept the default low/medium/xhigh map: a pi
+  `medium` on a Qwen4 engine — whose template lists low/high/xhigh and no
+  medium — sent a `medium` the template does not list. It now maps to `high`.
+  The live probe still wins over the card for a loaded model, and the
+  persisted cache fills only what the card leaves unset. As with the
+  `reasoning` flag, a removed declaration leaves the levels the cache
+  already holds in place.
 - A closed model picker, or a newer refresh that supersedes an in-flight one,
   no longer logs "failed to persist the model catalog". Pi rejects the pending
   publish with an abort error in that case. The abort is routine, and the next
