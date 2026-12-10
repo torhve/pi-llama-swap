@@ -71,6 +71,13 @@ export function isLlamaSwapProviderId(providerId: string): boolean {
 const downTaggedIds = new Set<string>();
 
 /**
+ * Instance ids already warned about for a /running failure this session. A
+ * persistently failing /running warns once instead of on every refresh; a
+ * successful read clears the id, so a later failure warns again.
+ */
+const runningWarnedIds = new Set<string>();
+
+/**
  * Outcome of the last probe per instance, reused by a catalog refresh that
  * follows closely: pi refreshes catalogs right after startup and twice per
  * picker open, and re-probing then would cost a second full round trip (or a
@@ -371,6 +378,8 @@ export interface InstanceModelFetch {
 	cleanModels: ProviderModelConfig[];
 	/** llama-swap process state per model id (from GET /running). */
 	runningStateByModel: Map<string, string>;
+	/** Error message when the /running read failed this pass; absent when it answered. */
+	runningError?: string;
 }
 
 /**
@@ -382,7 +391,7 @@ export interface InstanceModelFetch {
  * and persists newly discovered capabilities.
  * @param instance - Instance connection settings.
  * @param options - `signal`: caller cancellation (pi aborts a picker refresh).
- * @returns Model configs plus the observed per-model process states.
+ * @returns Model configs, the observed per-model process states, and any /running read failure.
  * @throws When the `/v1/models` probe fails.
  */
 export async function fetchInstanceModels(
@@ -409,6 +418,7 @@ export async function fetchInstanceModels(
 		reasoningEffortsByModel,
 		detectedByModel,
 		runningStateByModel,
+		runningError,
 	} = await buildModelLimits(
 		entries,
 		instance,
@@ -416,6 +426,17 @@ export async function fetchInstanceModels(
 		options?.signal,
 		instance.maxTokensOverrides,
 	);
+	if (runningError) {
+		if (!runningWarnedIds.has(instance.id)) {
+			runningWarnedIds.add(instance.id);
+			console.warn(
+				`[llama-swap] ${instance.id}: failed to read /running: ${runningError}. Running state is unavailable until a read succeeds.`,
+			);
+		}
+	} else if (!options?.signal?.aborted) {
+		// /running answered: re-arm the warning so a later failure warns again.
+		runningWarnedIds.delete(instance.id);
+	}
 	// Resolve the preserve-thinking setting once per instance, before mapping.
 	const preserveThinkingByModel = new Map<string, boolean>();
 	for (const entry of entries) {
@@ -461,7 +482,7 @@ export async function fetchInstanceModels(
 		}
 	}
 
-	return { models, cleanModels, runningStateByModel };
+	return { models, cleanModels, runningStateByModel, runningError };
 }
 
 /**

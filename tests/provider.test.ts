@@ -737,6 +737,50 @@ describe("fetchInstanceModels", () => {
 		expect(pi.registerProvider).not.toHaveBeenCalled();
 		expect(pi.unregisterProvider).not.toHaveBeenCalled();
 	});
+	it("warns when the /running read fails and still maps the model list", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1", context_length: 4096 })]);
+		mockFetch((url) =>
+			String(url).endsWith("/running") ? jsonResponse({ error: "boom" }, 500) : jsonResponse({}),
+		);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+		const result = await provider.fetchInstanceModels(createInstance());
+
+		expect(result.runningError).toContain("500");
+		expect(result.models).toHaveLength(1);
+		// No running state was observed, so the name carries no tag.
+		expect(result.models[0].name).toBe("model-1");
+		expect(warn).toHaveBeenCalledWith(expect.stringContaining("failed to read /running"));
+		warn.mockRestore();
+	});
+
+	it("warns once per failure episode and re-arms after a successful read", async () => {
+		const { provider, client } = await loadFresh();
+		client.fetchModels.mockResolvedValue([createEntry({ id: "model-1" })]);
+		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+		const failRunning = (url: string | URL | Request): Response =>
+			String(url).endsWith("/running") ? jsonResponse({ error: "boom" }, 500) : jsonResponse({});
+		const okRunning = (url: string | URL | Request): Response =>
+			String(url).endsWith("/running") ? jsonResponse({ running: [] }) : jsonResponse({});
+
+		// Two failures in a row warn once.
+		mockFetch(failRunning);
+		await provider.fetchInstanceModels(createInstance());
+		await provider.fetchInstanceModels(createInstance());
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		// A successful read re-arms the warning.
+		mockFetch(okRunning);
+		await provider.fetchInstanceModels(createInstance());
+		expect(warn).toHaveBeenCalledTimes(1);
+
+		// The next failure warns again.
+		mockFetch(failRunning);
+		await provider.fetchInstanceModels(createInstance());
+		expect(warn).toHaveBeenCalledTimes(2);
+		warn.mockRestore();
+	});
 
 	it("emits the preserve_* keys for a reasoning model with preserveThinking false", async () => {
 		const { provider, client } = await loadFresh();

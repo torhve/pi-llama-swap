@@ -32,6 +32,12 @@ is staging for the next release. See `AGENTS.md` for the rules.
 - The "status stream unavailable" line no longer shows as a warning in the
   chat area. It is still logged once to stderr per session, and live model
   tags stay off for that session.
+- A failed `/running` read is no longer silent. When the service is
+  unreachable, answers with an error status, or returns an unusable body, the
+  extension logs one line to stderr and leaves the running tags off. A later
+  successful read re-arms the warning, so a new failure warns again. Before,
+  the failure looked like "no models running": the catalog refreshed without
+  tags, and nothing said why.
 
 ## 0.7.0 — 2026-12-06
 

@@ -3,6 +3,7 @@
  */
 
 import { withAbortTimeout } from "./abort.js";
+import { LlamaSwapClientError } from "./client.js";
 import type { DetectedEngine, LlamaSwapInstance, ModelCapabilities, OpenAIModelEntry } from "./types.js";
 import { buildManagementBaseUrl } from "./url.js";
 
@@ -534,8 +535,9 @@ interface RunningModelInfo {
  * only there; the same ready-and-answered gate applies, since the card route can start a load.
  * @param managementBase - llama-swap management base URL (mounted path, no `/v1`).
  * @param apiKey - Optional Bearer token.
- * @param signal - Optional caller abort signal; an abort leaves the map partial or empty.
+ * @param signal - Optional caller abort signal; an abort leaves the per-model probes partial or empty.
  * @returns Map of model id → discovered info.
+ * @throws {LlamaSwapClientError} When the /running read fails; a caller abort surfaces the same way.
  */
 async function loadRunningModelInfo(
 	managementBase: string,
@@ -553,20 +555,24 @@ async function loadRunningModelInfo(
 	let response: Response;
 	try {
 		response = await fetch(url, { method: "GET", headers, signal: requestSignal });
-	} catch {
-		return result;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		throw new LlamaSwapClientError(`Cannot reach llama-swap management API at ${url}: ${message}`);
 	} finally {
 		cleanup();
 	}
 	if (!response.ok) {
-		return result;
+		throw new LlamaSwapClientError(`llama-swap /running returned ${response.status}`, response.status);
 	}
 
 	let payload: RunningResponse;
 	try {
 		payload = (await response.json()) as RunningResponse;
 	} catch {
-		return result;
+		throw new LlamaSwapClientError("Invalid JSON from llama-swap /running");
+	}
+	if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+		throw new LlamaSwapClientError("Unexpected /running response: expected an object");
 	}
 
 	await Promise.all(
@@ -632,12 +638,14 @@ async function loadRunningModelInfo(
  * declares it per model in /v1/models even when the model is unloaded, so a
  * `true` from any source wins and a missing live flag never demotes it.
  * Also reports only the values actually discovered this pass
- * (`detectedByModel`) so callers can persist them.
+ * (`detectedByModel`) so callers can persist them. A failed `/running` read
+ * sets `runningError` and leaves the running-derived maps empty, so the
+ * caller can report it instead of reading the failure as "nothing running".
  * @param entries - Models from GET /v1/models.
  * @param config - Instance connection settings.
  * @param overrides - Per-model context overrides (highest precedence).
  * @param signal - Optional caller abort signal, passed to the live probes.
- * @returns Context/max-token/capability maps, discovered-only caps, and running state per model id.
+ * @returns Context/max-token/capability maps, discovered-only caps, running state per model id, and any /running read failure.
  */
 export async function buildModelLimits(
 	entries: OpenAIModelEntry[],
@@ -654,6 +662,8 @@ export async function buildModelLimits(
 	detectedByModel: Map<string, ModelCapabilities>;
 	/** llama-swap process state per model id (from GET /running). */
 	runningStateByModel: Map<string, string>;
+	/** Error message when the /running read failed this pass; absent when it answered. */
+	runningError?: string;
 }> {
 	const contextByModel = new Map<string, number>();
 	const maxTokensByModel = new Map<string, number>();
@@ -710,7 +720,19 @@ export async function buildModelLimits(
 
 	const managementBase = buildManagementBaseUrl(config);
 	const skipModels = contextOverrides ? new Set(Object.keys(contextOverrides)) : undefined;
-	const running = await loadRunningModelInfo(managementBase, config.apiKey, signal);
+	let runningError: string | undefined;
+	let running: Map<string, RunningModelInfo>;
+	try {
+		running = await loadRunningModelInfo(managementBase, config.apiKey, signal);
+	} catch (err) {
+		if (signal?.aborted) {
+			// A caller abort is a cancellation, not a failure: stay quiet.
+			running = new Map();
+		} else {
+			running = new Map();
+			runningError = err instanceof Error ? err.message : String(err);
+		}
+	}
 	for (const [id, info] of running) {
 		// ponyail: models with context overrides keep their user-chosen size
 		if (!skipModels?.has(id) && info.ctx) {
@@ -826,6 +848,7 @@ export async function buildModelLimits(
 		reasoningEffortsByModel,
 		detectedByModel,
 		runningStateByModel,
+		runningError,
 	};
 }
 

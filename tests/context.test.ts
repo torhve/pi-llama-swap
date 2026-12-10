@@ -434,6 +434,75 @@ describe("buildModelLimits", () => {
 		expect(result.imageInputByModel.size).toBe(0);
 	});
 
+	it("reports a /running failure instead of reading it as no running models", async () => {
+		mockFetch(withRunning(jsonResponse({ error: "boom" }, 500), () => jsonResponse({})));
+		const entries = [createEntry({ id: "model-1", context_length: 4096 })];
+		const result = await buildModelLimits(entries, createInstance());
+
+		expect(result.runningError).toContain("500");
+		expect(result.runningStateByModel.size).toBe(0);
+		// The entry-derived values still come through.
+		expect(result.contextByModel.get("model-1")).toBe(4096);
+	});
+
+	it("reports an unreachable /running", async () => {
+		mockFetch(withRunning("unreachable", () => jsonResponse({})));
+		const result = await buildModelLimits([createEntry()], createInstance());
+		expect(result.runningError).toContain("Cannot reach");
+	});
+
+	it("reports invalid JSON from /running", async () => {
+		mockFetch(withRunning(new Response("not json", { status: 200 }), () => jsonResponse({})));
+		const result = await buildModelLimits([createEntry()], createInstance());
+		expect(result.runningError).toContain("Invalid JSON");
+	});
+
+	it("reports a /running body that is valid JSON but not an object", async () => {
+		// A 200 with an array or other non-object body is a schema mismatch, not
+		// "nothing running": it must surface, not fall through silently.
+		mockFetch(withRunning(new Response("[1,2,3]", { status: 200 }), () => jsonResponse({})));
+		const result = await buildModelLimits([createEntry()], createInstance());
+		expect(result.runningError).toContain("expected an object");
+	});
+
+	it("accepts a /running object with no running key as nothing running", async () => {
+		// A bare {} is a valid "no models running" answer, not a schema error.
+		mockFetch(withRunning(jsonResponse({}), () => jsonResponse({})));
+		const result = await buildModelLimits([createEntry()], createInstance());
+		expect(result.runningError).toBeUndefined();
+		expect(result.runningStateByModel.size).toBe(0);
+	});
+
+	it("stays quiet when the caller aborts the /running read", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		mockFetch((url) => {
+			if (String(url).endsWith("/running")) throw new Error("The operation was aborted");
+			return jsonResponse({});
+		});
+		const result = await buildModelLimits([createEntry()], createInstance(), undefined, controller.signal);
+		expect(result.runningError).toBeUndefined();
+	});
+
+	it("treats a non-caller abort of /running as a failure, not a cancellation", async () => {
+		// withAbortTimeout aborts an internal controller on timeout, not the
+		// caller's signal, so a timeout must surface as runningError, not stay quiet.
+		const controller = new AbortController();
+		mockFetch((url) => {
+			if (String(url).endsWith("/running")) throw new Error("The operation was aborted");
+			return jsonResponse({});
+		});
+		const result = await buildModelLimits([createEntry()], createInstance(), undefined, controller.signal);
+		expect(result.runningError).toContain("Cannot reach");
+		expect(controller.signal.aborted).toBe(false);
+	});
+
+	it("leaves runningError unset when /running answers", async () => {
+		mockFetch(withRunning(jsonResponse({ running: [] }), () => jsonResponse({})));
+		const result = await buildModelLimits([createEntry()], createInstance());
+		expect(result.runningError).toBeUndefined();
+	});
+
 	it("reads reasoning from the /v1/models card when /running is unreachable", async () => {
 		mockFetch(withRunning("unreachable", () => jsonResponse({})));
 		// An id never listed in /running never gets a /props probe, so the
