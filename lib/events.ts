@@ -57,10 +57,10 @@ export interface StatusWatcherOptions {
 /**
  * Parses one SSE frame. llama-swap sends frames of the form
  * `event:message\ndata:{"type":"modelStatus","data":"[...]"}` — the `data`
- * field is the payload JSON as a string. Frames of any other type and
- * malformed frames are skipped.
+ * field is the payload JSON as a string. The caller keeps only modelStatus
+ * frames; a frame without a parseable `data` field gives no envelope.
  * @param frame - One complete SSE frame (text between blank lines).
- * @returns The parsed envelope, or undefined when the frame is not a modelStatus payload.
+ * @returns The parsed envelope, or undefined when the frame carries no usable `data`.
  */
 export function parseFrame(frame: string): { type: string; payload: unknown } | undefined {
 	const dataLines = frame

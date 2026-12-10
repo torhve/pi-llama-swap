@@ -1,5 +1,6 @@
 /**
- * Resolve per-model context windows from llama-swap HTTP APIs only.
+ * Resolve per-model context windows, token limits, and capability flags
+ * from llama-swap HTTP APIs only.
  */
 
 import { withAbortTimeout } from "./abort.js";
@@ -171,7 +172,6 @@ const CARD_OFF_EFFORTS = new Set(["none", "minimal"]);
  * Returns the `reasoning_effort` levels an engine's model card publishes, or undefined.
  * Radiance probes its template at startup and writes the accepted levels into the
  * card's `capabilities.reasoning_efforts` (a JSON object or a JSON string). Its
- * `/props` hides the template text behind a local-operator gate, so the card is
  * `/props` hides the template text behind a local-operator gate, so the card is
  * the only reachable source. `none` and `minimal` are always served through the
  * engine's own off switch and never as template levels — the engine answers an
@@ -507,7 +507,6 @@ interface RunningModelInfo {
 	/** n_ctx in tokens (upstream /props, else `-c`/`--ctx-size` in cmd). */
 	ctx?: number;
 	/** Parsed /props for capability detection (vision, reasoning). */
-	/** Parsed /props for capability detection (vision, reasoning). */
 	props?: LlamaServerProps;
 	/** Effort levels from the engine's model card, when /props gave no template vocabulary. */
 	cardEfforts?: string[];
@@ -643,8 +642,10 @@ async function loadRunningModelInfo(
  * caller can report it instead of reading the failure as "nothing running".
  * @param entries - Models from GET /v1/models.
  * @param config - Instance connection settings.
- * @param overrides - Per-model context overrides (highest precedence).
+ * @param contextOverrides - Per-model context overrides (highest precedence).
  * @param signal - Optional caller abort signal, passed to the live probes.
+ * @param maxTokensOverrides - Per-model max output token overrides; keys are
+ *   prefix-matched and beat every discovered value (highest precedence).
  * @returns Context/max-token/capability maps, discovered-only caps, running state per model id, and any /running read failure.
  */
 export async function buildModelLimits(
@@ -785,7 +786,6 @@ export async function buildModelLimits(
 		runningStateByModel.set(id, info.state ?? "running");
 	}
 
-	// The catalog's declared levels fill the gaps the live probe left: a
 	// The card's declared levels fill the gaps the live probe left: an id
 	// absent from /running, such as a proxy alias, gains a vocabulary here.
 	// Only-if-not-set keeps the probe's template reading ahead of the card;

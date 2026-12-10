@@ -413,7 +413,8 @@ async function saveContextOverrideLocked(
 /**
  * Merges discovered model capabilities into the config file for an instance.
  * Per-field merge: previously cached fields are kept when absent from `caps`.
- * A discovered `false` never demotes a cached `true` (see mergeInto).
+ * imageInput and reasoning keep a cached `true` against a stale `false`;
+ * answerNow and engine have no such rule (see mergeInto).
  * @param instanceId - Provider id of the instance to update.
  * @param caps - Discovered capabilities per model id.
  */

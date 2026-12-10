@@ -95,9 +95,10 @@ const MAPPED_THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
  * Builds the pi thinking level → `reasoning_effort` map for one model.
  * With no effort vocabulary from the template, the default vocabulary is the
  * one this extension shipped before it read the template: `low`, `medium`,
- * `xhigh`. A vocabulary that lists the level sends it; a vocabulary that
- * omits it sends the highest listed tier below it, so pi's `medium` never
- * sends a value a Qwen4 template does not list.
+ * `xhigh`. A vocabulary that lists the level sends it. A vocabulary that
+ * omits it maps the level onto a tier it does list: `high` takes the top
+ * tier, `medium` the tier below the top, `low` and `minimal` the lowest
+ * tier, so pi's `medium` never sends a value a Qwen4 template does not list.
  * @param efforts - The `reasoning_effort` values the model's template lists.
  * @returns Map from pi thinking level to the effort value to send.
  */
@@ -130,8 +131,9 @@ export function buildThinkingLevelMap(efforts: string[] | undefined): Record<str
  * @param maxTokensByModel - Resolved max output tokens per model id.
  * @param imageInputByModel - Image input per model id (GET /v1/models entry flags,
  *   live GET /props of a running model, or the capabilities cache).
- * @param reasoningByModel - Models whose engine signals thinking support (the
- *   /props capability flag, else a chat template that renders a think block).
+ * @param reasoningByModel - Models whose engine signals thinking support: the
+ *   /props capability flag, a chat template that renders a think block, or a
+ *   /v1/models card that declares `capabilities.reasoning` true.
  * @param runningStateByModel - llama-swap process state per model id (GET /running).
  * @param preserveThinkingByModel - Resolved preserve-thinking setting per model id
  *   (`false` = stop replaying past thinking; absent or true = today's behaviour).
