@@ -9,8 +9,8 @@
  * The caller states what it wants with `sync(instanceId | null)`; this module
  * decides whether that is already true and otherwise switches the stream over.
  * When a stream never opened — a vhost that blocks /api/events, a refused
- * port — the manager warns once and leaves the instance alone for the rest of
- * the session: the catalog probes carry the model tags.
+ * port — the manager stays quiet for the rest of the session: the catalog
+ * probes carry the model tags.
  */
 
 import type { ModelEventEntry, startStatusWatcher } from "./events.js";
@@ -32,10 +32,10 @@ export interface StatusWatchManagerOptions {
 	/** Drop a pending trigger. Runs whenever a watcher stops or switches away. */
 	onCancel: () => void;
 	/**
+	/**
 	 * One instance's stream reported unavailable: the connect attempt failed and
-	 * the watcher will not retry this session. The caller decides the surface —
-	 * a notify toast, a footer status, nothing. The manager warns once per
-	 * instance per session and then leaves the instance alone.
+	 * the watcher will not retry this session. The manager warns nothing and
+	 * leaves the instance alone; the caller decides any surface.
 	 */
 	onUnavailable?: (instanceId: string, reason: string) => void;
 }
@@ -147,7 +147,7 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 			return;
 		}
 		if (unavailable.has(instanceId)) {
-			// Warned once already this session; stay quiet.
+			// Already reported unavailable this session; stay quiet.
 			return;
 		}
 		const abort = new AbortController();
@@ -156,9 +156,6 @@ export function createStatusWatchManager(options: StatusWatchManagerOptions): St
 			onModelStateChanged: buildOnModelStateChanged(instanceId),
 			onUnavailable: (reason) => {
 				unavailable.add(instanceId);
-				logger(
-					`${instanceId}: status stream unavailable (${reason}); the watcher does not retry this session. Catalog probes still update the model tags — this is harmless`,
-				);
 				onUnavailable?.(instanceId, reason);
 				if (activeInstanceId === instanceId) {
 					// The failed watcher is done: the active slot goes free.

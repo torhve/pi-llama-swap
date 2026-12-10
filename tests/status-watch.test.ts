@@ -412,11 +412,9 @@ describe("status watch change filter", () => {
 		await flush();
 		watchers[0].reportUnavailable("GET /api/events failed: HTTP 403");
 
-		// One warning, naming the instance, the reason, and the harmless fallback.
-		expect(logger).toHaveBeenCalledTimes(1);
-		expect(logger).toHaveBeenCalledWith(
-			"swap-a: status stream unavailable (GET /api/events failed: HTTP 403); the watcher does not retry this session. Catalog probes still update the model tags — this is harmless",
-		);
+		// No warning line: an unavailable stream is a silent no-op. The caller
+		// still hears about it, once, with the reason.
+		expect(logger).not.toHaveBeenCalled();
 		expect(onUnavailable).toHaveBeenCalledTimes(1);
 		expect(onUnavailable).toHaveBeenCalledWith("swap-a", "GET /api/events failed: HTTP 403");
 
@@ -424,7 +422,7 @@ describe("status watch change filter", () => {
 		manager.sync("swap-a");
 		await flush();
 		expect(startStatusWatcher).toHaveBeenCalledTimes(1);
-		expect(logger).toHaveBeenCalledTimes(1);
+		expect(logger).not.toHaveBeenCalled();
 		expect(onUnavailable).toHaveBeenCalledTimes(1);
 
 		// Switching away and back also stays quiet: the instance is left alone.
@@ -433,7 +431,7 @@ describe("status watch change filter", () => {
 		manager.sync("swap-a");
 		await flush();
 		expect(startStatusWatcher).toHaveBeenCalledTimes(2);
-		expect(logger).toHaveBeenCalledTimes(1);
+		expect(logger).not.toHaveBeenCalled();
 		expect(onUnavailable).toHaveBeenCalledTimes(1);
 	});
 
@@ -443,17 +441,17 @@ describe("status watch change filter", () => {
 		manager.sync("swap-a");
 		await flush();
 		watchers[0].reportUnavailable("connection refused");
-		expect(logger).toHaveBeenCalledTimes(1);
+		expect(logger).not.toHaveBeenCalled();
 
 		manager.stop();
 		manager.sync("swap-a");
 		await flush();
 		expect(startStatusWatcher).toHaveBeenCalledTimes(2);
-		expect(logger).toHaveBeenCalledTimes(1);
+		expect(logger).not.toHaveBeenCalled();
 
-		// The fresh watcher warns again if its stream also fails.
+		// The fresh watcher stays quiet too if its stream also fails.
 		watchers[1].reportUnavailable("connection refused");
-		expect(logger).toHaveBeenCalledTimes(2);
+		expect(logger).not.toHaveBeenCalled();
 	});
 });
 

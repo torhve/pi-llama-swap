@@ -6,7 +6,7 @@ package root and prints the version sections newer than the version it last reco
 form `## X.Y.Z — YYYY-MM-DD` and put the newest section first. `## Unreleased` is not an entry: it
 is staging for the next release. See `AGENTS.md` for the rules.
 
-## Unreleased
+## 0.8.0 — 2026-12-10
 
 - A model id that never appears in `/running` — a proxy alias, for example —
   now registers as thinking-capable when its `/v1/models` card answers
@@ -29,9 +29,10 @@ is staging for the next release. See `AGENTS.md` for the rules.
   no longer logs "failed to persist the model catalog". Pi rejects the pending
   publish with an abort error in that case. The abort is routine, and the next
   refresh stores the catalog as before.
-- The "status stream unavailable" line no longer shows as a warning in the
-  chat area. It is still logged once to stderr per session, and live model
-  tags stay off for that session.
+- The "status stream unavailable" line is gone. A stream that never opens
+  is now a silent no-op: the watcher still tries once per session, but it
+  logs nothing, and live model tags stay off for that session. Catalog
+  probes still refresh the tags.
 - A failed `/running` read is no longer silent. When the service is
   unreachable, answers with an error status, or returns an unusable body, the
   extension logs one line to stderr and leaves the running tags off. A later

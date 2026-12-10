@@ -1,6 +1,6 @@
 {
   "name": "@torhve/pi-llama-swap",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Pi extension: llama-swap provider with dynamic model discovery",
   "type": "module",
   "scripts": {
